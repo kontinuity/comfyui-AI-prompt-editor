@@ -8,7 +8,7 @@ Installation:
   its name.
 
 Requirements:
-  - Ollama (optional, for AI features): https://ollama.com
+  - OpenAI-compatible API endpoint (optional, for AI features)
   - PyAV (optional, for video-to-prompt):
         pip install "av>=10.0.0,<16"
     The video routes detect its absence and say so plainly, so everything

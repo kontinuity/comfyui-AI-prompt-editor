@@ -186,222 +186,29 @@ def _epe_ip_is_local_network(ip) -> bool:
                 or (ip.version == 4 and ip in _EPE_CGNAT_NET))
 
 
-# ── The Ollama destination allow-list ────────────────────────────────────
+# ── OpenAI-compatible API URL validation ─────────────────────────────────
 #
-# Loopback needs no configuration. Anything else must be named explicitly, by
-# someone with access to the machine, in the environment or in ComfyUI's user
-# directory — never over HTTP, because a list a caller can add itself to is not
-# a list.
-_EPE_ALLOW_ENV = "EPE_OLLAMA_ALLOWED_HOSTS"
-_EPE_DEFAULT_OLLAMA_PORT = 11434
-
-# Cached after the first consult. `None` means "not read yet"; the lock stops
-# two concurrent requests both seeding the file.
-_EPE_ALLOW_CACHE = None
-_EPE_ALLOW_LOCK = threading.Lock()
-
-_EPE_CONFIG_README = (
-    "Ollama running on another machine? Add each one as host:port in "
-    "ollamaAllowedHosts below, then restart ComfyUI. "
-    "Example: [\"192.168.1.50:11434\"]. "
-    "Leave the list empty to allow only this computer. "
-    "EPE never writes to this file again once it exists, so your edits are safe. "
-    "Any key EPE does not recognise is ignored, so notes can live here too."
-)
+# Both hosted public endpoints (e.g. https://api.openai.com/v1) and
+# self-hosted local/LAN endpoints (e.g. http://localhost:8000/v1) are
+# permitted. Link-local (169.254.0.0/16 cloud metadata), multicast, and
+# unspecified addresses are always blocked.
 
 
-def _epe_config_path():
-    """<ComfyUI user dir>/epe/config.json, or None if it cannot be located.
-
-    NOT the node's own folder: `custom_nodes/EPE/` is replaced on every update,
-    so a user's allow-list would silently vanish and present as "EPE stopped
-    seeing my Ollama". The user directory is what survives an update.
-    """
-    try:
-        base = folder_paths.get_user_directory()
-        if not base:
-            return None
-        return os.path.join(base, "epe", "config.json")
-    except Exception:
-        return None
-
-
-def _epe_norm_hostport(text, default_port=_EPE_DEFAULT_OLLAMA_PORT):
-    """'HOST:PORT' -> 'host:port', or '' if it is not one.
-
-    Accepts a bare host (the default Ollama port is assumed) and bracketed
-    IPv6. Rejects anything carrying a scheme, path, credentials or query: an
-    entry is a destination, not a URL, and quietly accepting a URL-shaped entry
-    would mean the user thinks they listed something they did not.
-    """
-    try:
-        s = str(text or "").strip().lower()
-    except Exception:
-        return ""
-    if not s or "/" in s or "@" in s or "?" in s or "#" in s or "\\" in s:
-        return ""
-    host = s
-    port = default_port
-    if s.startswith("["):                       # [::1]:11434
-        end = s.find("]")
-        if end < 0:
-            return ""
-        host = s[1:end]
-        rest = s[end + 1:]
-        if rest:
-            if not rest.startswith(":"):
-                return ""
-            port = rest[1:]
-    elif s.count(":") == 1:                     # host:port
-        host, port = s.split(":", 1)
-    elif s.count(":") > 1:                      # bare IPv6, no brackets
-        host = s
-    if not host:
-        return ""
-    try:
-        port = int(port)
-    except Exception:
-        return ""
-    if not (0 < port < 65536):
-        return ""
-    return "%s:%d" % (host, port)
-
-
-def _epe_seed_config(path):
-    """Write the starter config if — and only if — it is not already there.
-
-    Never at import: an `os.makedirs` against a dead mount blocks the whole
-    ComfyUI start, which is why this is reached from the first consult and not
-    from module scope. Failure is logged and ignored; loopback still works.
-    """
-    try:
-        if os.path.exists(path):
-            return
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        # x mode: if another process won the race between the exists() above
-        # and here, theirs stands and ours raises rather than overwriting it.
-        with io.open(path, "x", encoding="utf-8") as fh:
-            json.dump({"_readme": _EPE_CONFIG_README,
-                       "ollamaAllowedHosts": []}, fh, indent=2)
-        logger.info("EPE: wrote starter config to %s", path)
-    except FileExistsError:
-        pass
-    except Exception as exc:                                    # noqa: BLE001
-        logger.info("EPE: could not write starter config to %s (%s) — "
-                    "Ollama on this machine still works", path, exc)
-
-
-def _epe_read_allowed_hosts():
-    """The allow-list, as a set of 'host:port'. Loopback is not in it — that is
-    handled by the address check and needs no configuration.
-
-    NEVER FAILS OPEN. A malformed file, an unreadable directory or a garbage
-    env var all leave the list EMPTY, which means loopback-only. It must not be
-    possible to widen the allow-list by corrupting the file.
-    """
-    out = set()
-    raw = ""
-    try:
-        raw = os.environ.get(_EPE_ALLOW_ENV, "") or ""
-    except Exception:
-        raw = ""
-    for part in raw.replace(";", ",").split(","):
-        hp = _epe_norm_hostport(part)
-        if hp:
-            out.add(hp)
-
-    path = _epe_config_path()
-    if path:
-        _epe_seed_config(path)
-        try:
-            with io.open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                entries = data.get("ollamaAllowedHosts")
-                # A string is a common hand-edit ("192.168.1.50:11434" instead
-                # of a list). Accept it rather than silently ignoring the only
-                # line the user wrote.
-                if isinstance(entries, str):
-                    entries = [entries]
-                if isinstance(entries, list):
-                    for e in entries:
-                        hp = _epe_norm_hostport(e)
-                        if hp:
-                            out.add(hp)
-                        elif e not in (None, ""):
-                            logger.warning(
-                                "EPE: ignoring unusable ollamaAllowedHosts entry %r "
-                                "in %s — expected \"host:port\"", e, path)
-            else:
-                logger.warning("EPE: %s is not a JSON object — ignoring it", path)
-        except FileNotFoundError:
-            pass
-        except Exception as exc:                                # noqa: BLE001
-            logger.warning("EPE: could not read %s (%s) — allowing only this "
-                           "machine", path, exc)
-    return frozenset(out)
-
-
-def _epe_allowed_ollama_hosts():
-    global _EPE_ALLOW_CACHE
-    if _EPE_ALLOW_CACHE is not None:
-        return _EPE_ALLOW_CACHE
-    with _EPE_ALLOW_LOCK:
-        if _EPE_ALLOW_CACHE is None:
-            _EPE_ALLOW_CACHE = _epe_read_allowed_hosts()
-    return _EPE_ALLOW_CACHE
-
-
-def _epe_allow_hint():
-    """What to tell a user whose host was refused. Names the file AND the env
-    var, because which one they will reach for depends on how they launch."""
-    path = _epe_config_path() or "<ComfyUI>/user/epe/config.json"
-    return ("EPE only reaches Ollama on this computer by default. To allow "
-            "another machine, add it as \"host:port\" to ollamaAllowedHosts in "
-            "%s (or set %s), then restart ComfyUI." % (path, _EPE_ALLOW_ENV))
-
-
-def _epe_check_ollama_url(url: str) -> str:
-    """Ollama must live on localhost, or on a host the machine's owner has
-    explicitly allowed. Returns '' if OK, else an error message."""
+def _epe_check_api_url(url: str) -> str:
+    """Validate an OpenAI-compatible API base URL. Returns '' if OK, else an error message."""
     try:
         from urllib.parse import urlparse
         u = urlparse(url)
         if u.scheme not in ("http", "https"):
-            return "ollamaUrl must be http(s)"
+            return "apiUrl must be http(s)"
         ips = _epe_resolved_ips(u.hostname or "")
         if not ips:
-            return "ollamaUrl host did not resolve"
-        # NOT the media predicate negated. That one is a deny-list and has
-        # been widened twice; every widening makes something newly ACCEPTABLE
-        # here, which is the opposite of what was wanted — multicast became a
-        # valid ollamaUrl target the moment it was added there.
-        if not all(_epe_ip_is_local_network(ip) for ip in ips):
-            return "ollamaUrl must point to localhost or a private-network address"
-        # Link-local is 169.254.0.0/16 -- "private" by the test above, but it
-        # is also where cloud metadata lives (169.254.169.254) and it is never
-        # a real Ollama host.
-        if any(ip.is_link_local for ip in ips):
-            return "ollamaUrl must not point to a link-local address"
-        # THE ALLOW-LIST. Everything above is a deny-list by range and lets any
-        # LAN host through; this is the part that names destinations.
-        #
-        # Loopback needs no entry — it is this machine, which the caller can
-        # already reach directly. Anything else must have been listed by
-        # someone with access to the machine.
-        #
-        # NOTE THE ORDER: the range checks above still ran. The allow-list only
-        # ever NARROWS — listing a public host does not buy a public fetch.
-        if all(ip.is_loopback for ip in ips):
-            return ""
-        hostport = _epe_norm_hostport(
-            "[%s]:%s" % (u.hostname, u.port) if (u.hostname or "").count(":") > 1
-            else "%s:%s" % (u.hostname, u.port or _EPE_DEFAULT_OLLAMA_PORT))
-        if hostport and hostport in _epe_allowed_ollama_hosts():
-            return ""
-        return _epe_allow_hint()
+            return "apiUrl host did not resolve"
+        if any(ip.is_link_local or ip.is_multicast or ip.is_unspecified for ip in ips):
+            return "apiUrl must not point to a link-local, multicast, or unspecified address"
+        return ""
     except Exception:
-        return "Invalid ollamaUrl"
+        return "Invalid apiUrl"
 
 
 def _epe_check_media_url(url: str) -> str:
@@ -597,36 +404,19 @@ async def _epe_finish_response(resp, drain=True):
         raise _cancelled
 
 
-def _epe_normalize_ollama_url(url: str) -> str:
-    """Drop params, query and fragment from a user-supplied Ollama base URL.
+def _epe_normalize_api_url(url: str) -> str:
+    """Drop params, query, fragment, and userinfo from a user-supplied API base URL.
 
-    Endpoints are built by concatenation -- f"{base}/api/generate" -- so a base
-    ending in '#' or '?x=' swallowed the suffix and let the request land on an
-    arbitrary path of a private host. Keeping the path preserves reverse-proxy
-    setups such as http://box:8080/ollama; dropping the rest closes the hole.
+    Endpoints are built by concatenation -- f"{base}/chat/completions" -- so a
+    base ending in '#' or '?x=' would swallow the suffix. Keeping the path
+    preserves versioned or proxied base URLs such as https://api.openai.com/v1.
     """
-    # `(url or "")` absorbs only FALSY wrong types — the `or {}` idiom the
-    # coercion helpers exist to replace. `{"ollamaUrl": 1}` reached .strip()
-    # here, OUTSIDE the try below, and escaped five handlers as a 500 while
-    # every neighbouring field answered 400.
     raw = _epe_s(url).strip()
     try:
         from urllib.parse import urlparse, urlunparse
         u = urlparse(raw)
         if not u.scheme or not u.netloc:
             return raw.rstrip("/")
-        # Reconstruct netloc from hostname + port only. `u.netloc` preserves
-        # `user:pass@` — the SSRF guards use `u.hostname` and don't see it,
-        # but the eventual `f"{base}/api/generate"` sends those credentials
-        # as HTTP Basic Auth to Ollama, which will log them. Ollama does
-        # not use auth, so this is always garbage the user pasted in by
-        # mistake. Stripping is safe and prevents a credential leak into
-        # whichever machine's log file the server writes to.
-        #
-        # IPv6: u.hostname strips the brackets from [::1] and returns "::1".
-        # Reassembling as "::1:11434" is ambiguous (three colons) and every
-        # HTTP client and re-parse will reject it. Put the brackets back
-        # when the hostname contains a colon.
         _host = u.hostname or ""
         if ":" in _host:
             _host = "[" + _host + "]"
@@ -1113,22 +903,28 @@ def _epe_find_negative_marker(body):
 
 
 def _epe_message_content(data):
-    """content of an Ollama /api/chat reply, or "".
-
-    `data.get("message", {}).get("content", "").strip()` assumed three things
-    at once: that the body decoded to a dict, that "message" is a dict, and
-    that "content" is a str. _epe_json_capped returns None for an empty body
-    and whatever type the JSON was otherwise, so an Ollama that answers 200
-    with `null`, a list, or `{"message": "text"}` raised AttributeError out of
-    the handler as a generic 500.
-    """
+    """Extract assistant message text from an OpenAI /chat/completions reply, or ""."""
     if not isinstance(data, dict):
         return ""
-    msg = data.get("message")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    msg = first.get("message")
     if not isinstance(msg, dict):
         return ""
     content = msg.get("content")
-    return content.strip() if isinstance(content, str) else ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts).strip()
+    return ""
 
 
 class _EpeAvMissing(Exception):
@@ -1494,25 +1290,15 @@ def _epe_guarded_session(limit_per_host=6, **kwargs):
         **kwargs)
 
 
-class _EpeOllamaResolver(_EpeAbstractResolver):
-    """The mirror image of _EpeGuardedResolver, for the Ollama base URL.
+class _EpeAiResolver(_EpeAbstractResolver):
+    """Resolver for OpenAI-compatible API base URLs.
 
-    Ollama is expected on loopback or the user's own network, so here it is a
-    PUBLIC address that gets refused. _epe_check_ollama_url runs before the
-    request and aiohttp then resolved the name again at connect time, leaving
-    exactly the rebinding window the media routes closed: a short-TTL name
-    answers 127.0.0.1 for the check and an attacker's address for the
-    connection, and the user's prompt is POSTed to it.
-
-    Literal IPs never reach a resolver — aiohttp short-circuits those — but the
-    pre-check already covers them.
+    Allows both public hosted endpoints and local/LAN endpoints, while
+    blocking link-local (169.254.0.0/16 cloud metadata), multicast, and
+    unspecified addresses at connect time to prevent DNS-rebinding SSRF.
     """
 
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        loop = asyncio.get_running_loop()
-        # loop.getaddrinfo dispatches to asyncio's DEFAULT executor — the
-        # pool this module deliberately moved its DNS work off. Do the
-        # lookup in EPE's own DNS pool instead.
         infos = await _epe_getaddrinfo_gated(host, port, family)
         out = []
         for fam, _type, proto, _canon, sockaddr in infos:
@@ -1522,11 +1308,9 @@ class _EpeOllamaResolver(_EpeAbstractResolver):
             except ValueError:
                 raise OSError(errno.EHOSTUNREACH,
                               f"unresolvable address for {host}")
-            # Same two rules as _epe_check_ollama_url: local only, and never
-            # link-local (169.254.169.254 is cloud metadata, not Ollama).
-            if not _epe_ip_is_local_network(ip) or ip.is_link_local:
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
                 raise OSError(errno.EHOSTUNREACH,
-                              f"blocked non-local address {ip_str} for {host}")
+                              f"blocked address {ip_str} for {host}")
             out.append({"hostname": host, "host": ip_str, "port": sockaddr[1],
                         "family": fam, "proto": proto,
                         "flags": socket.AI_NUMERICHOST})
@@ -1536,17 +1320,16 @@ class _EpeOllamaResolver(_EpeAbstractResolver):
         return None
 
 
-_EPE_OLLAMA_RESOLVER = None
+_EPE_AI_RESOLVER = None
 
 
-def _epe_ollama_session(**kwargs):
-    """ClientSession for the user's Ollama base URL: refuses at connect time to
-    reach anything outside loopback / the private network."""
-    global _EPE_OLLAMA_RESOLVER
-    if _EPE_OLLAMA_RESOLVER is None:
-        _EPE_OLLAMA_RESOLVER = _EpeOllamaResolver()
+def _epe_ai_session(**kwargs):
+    """ClientSession for OpenAI-compatible API endpoints."""
+    global _EPE_AI_RESOLVER
+    if _EPE_AI_RESOLVER is None:
+        _EPE_AI_RESOLVER = _EpeAiResolver()
     return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(resolver=_EPE_OLLAMA_RESOLVER,
+        connector=aiohttp.TCPConnector(resolver=_EPE_AI_RESOLVER,
                                        limit_per_host=6),
         **kwargs)
 
@@ -3589,12 +3372,6 @@ async def epe_prompts_workflow_detail(request):
 
 # ── Ollama integration for Vid2Prompt and Image2Prompt ────────────────────────
 
-_OLLAMA_KNOWN_MODELS = [
-    {"name": "qwen3.5:4b",  "diskGb": 3.4,  "label": "Qwen3.5 4B"},
-    {"name": "qwen3.5:9b",  "diskGb": 6.6,  "label": "Qwen3.5 9B"},
-    {"name": "qwen3.5:27b", "diskGb": 17.0, "label": "Qwen3.5 27B"},
-]
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # AESTHETIC POOL — rotates per call to give the LLM diverse, committed aesthetic
 # references without collapsing onto a fixed menu every generation.
@@ -4335,366 +4112,149 @@ def _build_image_system_prompt(style: str = None, length_slider=None, focus_slid
 
 
 
-def _epe_url_is_loopback(url: str) -> bool:
-    """True only if the URL host is localhost / a loopback IP — i.e. Ollama
-    would be on THIS machine, so it is safe for us to try to start it."""
+def _epe_ai_headers(api_key: str) -> dict:
+    """Build request headers for an OpenAI-compatible endpoint."""
+    key = _epe_s(api_key).strip()
+    if key:
+        return {"Authorization": f"Bearer {key}"}
+    return {}
+
+
+def _epe_extract_upstream_error(text: str, status: int) -> str:
+    """Extract a concise error message from an OpenAI-compatible error body."""
+    msg = f"API returned HTTP {status}"
     try:
-        from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").strip()
-        if host in ("localhost",):
-            return True
-        return ipaddress.ip_address(host).is_loopback
+        j = json.loads(text)
+        if isinstance(j, dict):
+            err = j.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                return err["message"][:300]
+            if isinstance(err, str):
+                return err[:300]
+            if isinstance(j.get("message"), str):
+                return j["message"][:300]
     except Exception:
-        return False
+        pass
+    return msg
 
 
-# Handles of the servers we launched. `start_new_session=True` changes the
-# SESSION, not the parent — `ollama serve` stays a child of the ComfyUI
-# process — so a launch that exits immediately (the usual case: the port is
-# already bound) leaves an unreaped entry in the process table for as long as
-# ComfyUI runs. One per click of "check Ollama".
-_EPE_SPAWNED = []
-# One launch at a time, and not again for a while. There was no lock, no
-# in-flight de-duplication and no cooldown, so N concurrent /epe/ollama/check
-# requests all reached Popen and forked the ComfyUI process — which holds the
-# CUDA context and the model weights — N times, with all but one failing to
-# bind the port and exiting. The lock also protects _EPE_SPAWNED itself, which
-# _epe_reap_spawned REBOUND rather than mutated: two pool threads racing there
-# dropped each other's handles before anything had poll()ed them.
-_EPE_SPAWN_LOCK     = threading.Lock()
-_EPE_SPAWN_COOLDOWN = 30.0    # seconds
-_EPE_SPAWN_LAST     = 0.0     # monotonic — last SUCCESSFUL launch
-_EPE_SPAWN_FAILED_AT = 0.0    # monotonic — last launch that could not fork
+async def _epe_probe_openai(api_url: str, api_key: str = ""):
+    """Probe an OpenAI-compatible endpoint via GET /models.
 
-# In-flight auto-start dedupe. Two rapid /epe/ollama/check requests both
-# found "not running", both spawned once (protected by _EPE_SPAWN_LOCK +
-# cooldown above), but then each spun their own 15 s poll loop looking
-# for the port to come up. The second is redundant — the first will do
-# the polling. Key: normalized ollama_url → asyncio.Event set when the
-# primary handler finishes waiting.
-_EPE_AUTOSTART_INFLIGHT = _epe_singleton("_EPE_AUTOSTART_INFLIGHT", dict)
-
-
-def _epe_reap_spawned():
-    """poll() every server we launched, dropping the ones that have exited.
-
-    poll() is what performs the wait, so calling it is the reaping. Kept small
-    and never awaited: this runs in the same executor call as the launch."""
-    live = []
-    for p in list(_EPE_SPAWNED):
-        try:
-            if p.poll() is None:
-                live.append(p)
-        except Exception:
-            pass
-    # In place. Rebinding the name let a concurrent launcher append to the
-    # list object this call is about to replace, so its handle vanished
-    # unreaped. Callers hold _EPE_SPAWN_LOCK.
-    _EPE_SPAWNED[:] = live
-
-
-def _epe_try_start_ollama(ollama_url: str):
-    """Attempt to start a local Ollama server. Returns a reason string:
-    'spawned' on success launching the process, or a failure reason that the
-    frontend turns into a targeted message. Never starts a remote Ollama."""
-    global _EPE_SPAWN_LAST, _EPE_SPAWN_FAILED_AT
-    if not _epe_url_is_loopback(ollama_url):
-        return "remote"                 # not our machine — can't start it
-    exe = shutil.which("ollama")
-    if not exe:
-        return "not_on_path"            # binary not found for this process
-    # Serialised and rate-limited. There was no lock, no in-flight
-    # de-duplication and no cooldown, so N concurrent /epe/ollama/check
-    # requests all reached Popen and forked the ComfyUI process — which holds
-    # the CUDA context and the model weights — N times, with all but one
-    # failing to bind the port and exiting. A caller that finds one already
-    # coming up is told "spawned", which is true, and waits for that one.
-    with _EPE_SPAWN_LOCK:
-        _epe_reap_spawned()
-        if _EPE_SPAWNED:
-            return "spawned"            # one we launched is still running
-        _now = time.monotonic()
-        if _now - _EPE_SPAWN_LAST < _EPE_SPAWN_COOLDOWN:
-            return "spawned"            # one was launched moments ago
-        # A FAILED launch is rate-limited too, on its own stamp. Reporting it
-        # as "spawned" was the round-40 bug — the frontend showed "starting
-        # Ollama…" and the poll loop waited fifteen seconds for a server that
-        # was never started — but stamping nothing at all removed the rate
-        # limit entirely on that path: a binary present on PATH but not
-        # executable made every single /epe/ollama/check re-attempt the
-        # fork/exec, once per poll, for as long as the panel was open.
-        if _now - _EPE_SPAWN_FAILED_AT < _EPE_SPAWN_COOLDOWN:
-            return "spawn_failed"       # one failed moments ago; same answer
-        _r = _epe_popen_ollama(exe)
-        if _r == "spawned":
-            _EPE_SPAWN_LAST = _now
-        else:
-            _EPE_SPAWN_FAILED_AT = _now
-        return _r
-
-
-def _epe_popen_ollama(exe):
-    """The launch itself. The caller holds _EPE_SPAWN_LOCK."""
+    Returns (reachable: bool, models: list[str], error: str).
+    """
     try:
-        kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        if os.name == "nt":
-            # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP so it outlives us
-            kwargs["creationflags"] = 0x00000008 | 0x00000200
-        else:
-            kwargs["start_new_session"] = True   # detach from ComfyUI on POSIX
-        _proc = subprocess.Popen([exe, "serve"], **kwargs)
-        # Held so a later call can poll() it. Bounded: the list only ever
-        # holds servers that are still running, and there is at most one real
-        # Ollama per machine.
-        _EPE_SPAWNED.append(_proc)
-        if len(_EPE_SPAWNED) > 32:
-            del _EPE_SPAWNED[:-32]
-        return "spawned"
-    except Exception as e:
-        logger.warning(f"EPE: could not launch 'ollama serve': {e}")
-        return "spawn_failed"
-
-
-async def _epe_probe_ollama(ollama_url: str):
-    """Return (running: bool, installedModels: [str]). Generous timeout so a
-    cold start / model-loading server isn't misread as 'not running'."""
-    try:
-        async with _epe_ollama_session() as session:
+        headers = _epe_ai_headers(api_key)
+        async with _epe_ai_session() as session:
             async with session.get(
-                f"{ollama_url}/api/tags",
+                f"{api_url}/models",
+                headers=headers,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=12),
+                timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
                 if resp.status == 200:
                     data = await _epe_json_capped(resp)
                     if not isinstance(data, dict):
-                        return False, []
-                    # `{"models": "none"}` iterated CHARACTERS and
-                    # `{"models": ["qwen"]}` iterated STRINGS; either way
-                    # `m.get` raised AttributeError into the bare `except`
-                    # below, so a server that IS running reported as down —
-                    # and epe_ollama_check then forked `ollama serve` and
-                    # spent its poll loop proving the same thing 24 times.
-                    # ollamaUrl is client-supplied and any private address is
-                    # accepted, so this shape is not hypothetical.
-                    models = [_epe_s(_epe_d(m).get("name")) or
-                              _epe_s(_epe_d(m).get("model"))
-                              for m in _epe_l(data.get("models"))]
-                    return True, [n for n in models if n]
-    except Exception:
-        pass
-    return False, []
+                        return True, [], ""
+                    models = [
+                        _epe_s(_epe_d(m).get("id"))
+                        for m in _epe_l(data.get("data"))
+                    ]
+                    return True, [n for n in models if n], ""
+                text = await _epe_text_capped(resp)
+                return False, [], _epe_extract_upstream_error(text, resp.status)
+    except Exception as exc:
+        msg, _ = _epe_upstream_reason(exc, "API endpoint")
+        return False, [], msg
 
 
-@routes.post("/epe/ollama/check")
+@routes.post("/epe/ai/check")
 @_epe_guard
-async def epe_ollama_check(request):
+async def epe_ai_check(request):
     """
-    Check if Ollama is running and which known models are installed. If it is
-    not reachable and it lives on this machine, try to start it automatically
-    (spawn `ollama serve`) and wait for it to come up.
-    Returns: { running, ollamaUrl, installedModels, knownModels, autoStart }
-      autoStart: null | 'spawned' | 'not_on_path' | 'remote' | 'spawn_failed'
-                 | 'already_starting'  (another check is mid-spawn for this URL)
+    Check connectivity to an OpenAI-compatible endpoint and list available models.
+    POST body: { "apiUrl": str, "apiKey": str }
+    Returns: { running, apiUrl, models, error, epeVersion }
     """
     try:
         body = await _epe_json_object(request)
         if body is None:
             return web.json_response(
                 {"error": "request body must be a JSON object"}, status=400)
-        ollama_url = _epe_normalize_ollama_url(body.get("ollamaUrl", "http://localhost:11434"))
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
+        api_url = _epe_normalize_api_url(body.get("apiUrl") or "https://api.openai.com/v1")
+        api_key = _epe_s(body.get("apiKey")).strip()
+        _u_err = await _epe_dns_check_msg(_epe_check_api_url, api_url)
         if _u_err:
             return web.json_response({"error": _u_err}, status=400)
 
-        # Reap any zombie ollama we spawned earlier. `_epe_reap_spawned` was
-        # previously called only when `running` was false (via
-        # `_epe_try_start_ollama`), so a spawn that exited immediately
-        # followed by the user starting ollama by hand left a <defunct>
-        # child until process shutdown. Running it here catches both cases.
-        #
-        # NON-BLOCKING, because this runs on ComfyUI's event loop.
-        # _epe_try_start_ollama holds this same lock in a pool thread across
-        # subprocess.Popen(..., start_new_session=True) — and start_new_session
-        # disables CPython's posix_spawn fast path, so that is a real fork() of
-        # the ComfyUI process with its CUDA context and model weights resident.
-        # A blocking acquire here stopped the whole loop — websockets, /prompt,
-        # queue updates, every other node — for the duration: 1.66 s measured
-        # with two EPE nodes checking at once.
-        #
-        # Skipping is free. The holder is _epe_try_start_ollama, which reaps
-        # on its own way through, and the atexit hook reaps whatever is left.
-        if _EPE_SPAWN_LOCK.acquire(blocking=False):
-            try:
-                _epe_reap_spawned()
-            except Exception:
-                pass
-            finally:
-                _EPE_SPAWN_LOCK.release()
-
-        running, installed = await _epe_probe_ollama(ollama_url)
-
-        auto_start = None
-        if not running:
-            # Dedupe against a concurrent /epe/ollama/check that already
-            # started the auto-start dance for the same URL. Without this,
-            # a second click while the first is still in its 15 s poll loop
-            # burns its own 15 s waiting on the same port.
-            _inflight = _EPE_AUTOSTART_INFLIGHT.get(ollama_url)
-            if _inflight is not None:
-                try:
-                    # 18 s = 15 s primary poll + a little probe headroom.
-                    await asyncio.wait_for(_inflight.wait(), timeout=18.0)
-                except asyncio.TimeoutError:
-                    pass
-                running, installed = await _epe_probe_ollama(ollama_url)
-                # The PRIMARY's outcome, if it left one. "already_starting"
-                # means "someone is spawning it, wait" — which is a lie when
-                # the primary's real answer was `not_on_path` (Ollama is not
-                # installed) or `spawn_failed`. Two nodes open on a machine
-                # without Ollama used to give one of them correct install
-                # instructions and the other "wait a few seconds", for up to
-                # 18 s — past the frontend's own 20 s abort.
-                _primary = getattr(_inflight, "_epe_outcome", None)
-                if _primary in ("not_on_path", "spawn_failed"):
-                    auto_start = _primary
-                else:
-                    auto_start = "already_starting"
-            else:
-                _done = asyncio.Event()
-                _EPE_AUTOSTART_INFLIGHT[ollama_url] = _done
-                try:
-                    # shutil.which walks PATH and Popen forks: both are blocking,
-                    # and both were running on the event loop that ComfyUI uses to
-                    # execute the graph.
-                    auto_start = await asyncio.get_running_loop().run_in_executor(
-                        _EPE_POOL, _epe_try_start_ollama, ollama_url)
-                    # Published on the Event itself, which is the object every
-                    # deduped waiter already holds. Set before the poll loop,
-                    # so a waiter that wakes on the timeout rather than on
-                    # `_done` still sees it.
-                    try:
-                        _done._epe_outcome = auto_start
-                    except Exception:
-                        pass
-                    if auto_start == "spawned":
-                        # A WALL CLOCK, not a fixed iteration count. Each probe has
-                        # its own 12 s ceiling, so twenty-four of them against a port
-                        # that accepts and then stalls held this handler — and a
-                        # connection per iteration — for about five minutes.
-                        _wait_until = asyncio.get_running_loop().time() + 15.0
-                        while asyncio.get_running_loop().time() < _wait_until:
-                            await asyncio.sleep(0.5)
-                            running, installed = await _epe_probe_ollama(ollama_url)
-                            if running:
-                                break
-                finally:
-                    # Wake any deduped waiter and drop the slot BEFORE any
-                    # return path. A crashed primary must not permanently
-                    # pin future auto-starts on this URL.
-                    _EPE_AUTOSTART_INFLIGHT.pop(ollama_url, None)
-                    _done.set()
-
-        logger.info(f"EPE: ollama check running={running} autoStart={auto_start} "
-                    f"models={len(installed)}")
-        # Version in the response so a bug report always carries it,
-        # without asking the reporter to paste startup logs. See __init__.py
-        # for the discovery order (importlib.metadata → pyproject fallback).
+        running, models, err_msg = await _epe_probe_openai(api_url, api_key)
+        logger.info(f"EPE: AI endpoint check running={running} models={len(models)}")
         try:
             from . import EPE_VERSION as _epe_version
         except Exception:
             _epe_version = "unknown"
         return web.json_response({
-            "running":         running,
-            "ollamaUrl":       ollama_url,
-            "installedModels": installed,
-            "knownModels":     _OLLAMA_KNOWN_MODELS,
-            "autoStart":       auto_start,
-            "epeVersion":      _epe_version,
+            "running":    running,
+            "apiUrl":     api_url,
+            "models":     models,
+            "error":      err_msg,
+            "epeVersion": _epe_version,
         })
 
     except Exception as e:
-        logger.error(f"Error in epe_ollama_check: {e}", exc_info=True)
+        logger.error(f"Error in epe_ai_check: {e}", exc_info=True)
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
-@routes.post("/epe/ollama/generate")
+@routes.post("/epe/ai/generate")
 @_epe_guard
-async def epe_ollama_generate_proxy(request):
+async def epe_ai_generate_proxy(request):
     """
-    Server-side proxy for Ollama's /api/generate (text features). Browsers can
-    only call Ollama directly from localhost origins — any other origin gets a
-    CORS 403. Backend-to-Ollama requests carry no Origin, so routing through
-    here works regardless of how ComfyUI is accessed, with no OLLAMA_ORIGINS.
-    Body: the normal Ollama generate payload plus "ollamaUrl".
-    Streams Ollama's NDJSON response back unchanged.
+    Server-side proxy for OpenAI-compatible POST /chat/completions.
+    Body: OpenAI chat completions payload plus "apiUrl" and optional "apiKey".
+    Streams SSE response back unchanged.
     """
     try:
         body = await _epe_json_object(request)
         if body is None:
             return web.json_response(
                 {"error": "request body must be a JSON object"}, status=400)
-        ollama_url = _epe_normalize_ollama_url(body.pop("ollamaUrl", "") or "http://localhost:11434")
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
+        api_url = _epe_normalize_api_url(body.pop("apiUrl", "") or "https://api.openai.com/v1")
+        api_key = _epe_s(body.pop("apiKey", "")).strip()
+        _u_err = await _epe_dns_check_msg(_epe_check_api_url, api_url)
         if _u_err:
             return web.json_response({"error": _u_err}, status=400)
 
+        headers = _epe_ai_headers(api_key)
         timeout = aiohttp.ClientTimeout(total=600, sock_read=300)
-        async with _epe_ollama_session(timeout=timeout) as session:
-            async with session.post(f"{ollama_url}/api/generate", json=body,
-                                    allow_redirects=False) as upstream:
+        async with _epe_ai_session(timeout=timeout) as session:
+            async with session.post(f"{api_url}/chat/completions", json=body,
+                                    headers=headers, allow_redirects=False) as upstream:
                 if upstream.status != 200:
                     text = await _epe_text_capped(upstream)
-                    logger.warning("epe_ollama_generate proxy: Ollama HTTP %s: %s",
+                    logger.warning("epe_ai_generate proxy: upstream HTTP %s: %s",
                                    upstream.status, text[:400])
-                    # 502, not Ollama's own status: a 500 from Ollama was
-                    # arriving at the browser as a 500 attributed to ComfyUI.
-                    # Ollama's own `error` string is worth keeping — "model 'x'
-                    # not found" is the message the user needs — but the raw
-                    # body is not, and it is bounded here either way.
-                    _msg = "Ollama returned HTTP %d" % upstream.status
-                    try:
-                        _j = json.loads(text)
-                        if isinstance(_j, dict) and isinstance(_j.get("error"), str):
-                            _msg = _j["error"][:300]
-                    except Exception:
-                        pass
+                    _msg = _epe_extract_upstream_error(text, upstream.status)
                     return web.json_response({"error": _msg}, status=502)
                 resp = web.StreamResponse()
                 resp.headers["Content-Type"] = upstream.headers.get(
-                    "Content-Type", "application/x-ndjson")
+                    "Content-Type", "text/event-stream")
                 await resp.prepare(request)
-                # Past prepare() the response is committed: the status line and
-                # headers are on the wire and part of the body may be too.
-                # Returning a web.json_response from here — which is what the
-                # handler's outer `except Exception` did — hands aiohttp a
-                # SECOND response for the same request, and the stream never
-                # gets its terminating chunk. The browser's fetch promise then
-                # never settles: the editor sits in "streaming" with the
-                # textarea read-only until the page is reloaded.
-                #
-                # The old catch tuple missed the two failures that actually
-                # happen. `aiohttp.ClientPayloadError` (Ollama dies mid-body,
-                # e.g. OOM-killed or restarted) and `asyncio.TimeoutError`
-                # (sock_read=300 on a stalled generate) are neither
-                # ConnectionError nor CancelledError.
                 try:
                     async for chunk in upstream.content.iter_any():
                         await resp.write(chunk)
                 except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
-                    # Browser aborted (user cancel) — stop pulling from Ollama.
-                    # The socket is already gone; there is nothing to finish.
                     return resp
                 except Exception as _exc:
                     logger.warning(
-                        "epe_ollama_generate proxy: upstream stream ended "
+                        "epe_ai_generate proxy: upstream stream ended "
                         "early (%s: %s)", type(_exc).__name__, _exc)
-                    # An NDJSON line in the shape the frontend already handles,
-                    # so the editor leaves streaming state and shows the reason.
                     try:
-                        await resp.write(json.dumps(
-                            {"error": "Ollama stopped responding mid-reply"}
-                        ).encode() + b"\n")
+                        await resp.write(
+                            b"data: " + json.dumps(
+                                {"error": {"message": "API endpoint stopped responding mid-reply"}}
+                            ).encode() + b"\n\n"
+                        )
                     except Exception:
                         pass
                 try:
@@ -4705,130 +4265,20 @@ async def epe_ollama_generate_proxy(request):
 
     except aiohttp.ClientConnectorError:
         return web.json_response(
-            {"error": "Could not reach Ollama — is it running?"}, status=502)
+            {"error": "Could not reach API endpoint"}, status=502)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        # A stalled Ollama (the 600 s / 300 s ceilings) raises TimeoutError,
-        # and a socket that dies before the response raises ClientOSError or
-        # ServerDisconnectedError — none of them ClientConnectorError, so all
-        # three reached the generic handler as HTTP 500.
-        return _epe_upstream_error("epe_ollama_generate proxy", e, "Ollama")
+        return _epe_upstream_error("epe_ai_generate proxy", e, "API endpoint")
     except Exception as e:
-        logger.error(f"Error in epe_ollama_generate proxy: {e}", exc_info=True)
+        logger.error(f"Error in epe_ai_generate proxy: {e}", exc_info=True)
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
-@routes.post("/epe/ollama/pull")
+@routes.post("/epe/ai/generate-image")
 @_epe_guard
-async def epe_ollama_pull(request):
+async def epe_ai_generate_image(request):
     """
-    Pull an Ollama model. Streams progress back as newline-delimited JSON.
-    POST body: { "modelName": "qwen3-vl:8b", "ollamaUrl": "http://localhost:11434" }
-    """
-    try:
-        body = await _epe_json_object(request)
-        if body is None:
-            return web.json_response(
-                {"error": "request body must be a JSON object"}, status=400)
-        model_name = _epe_s(body.get("modelName")).strip()
-        # A registry-qualified reference (host/user/model) tells Ollama to fetch
-        # from somewhere else entirely, so only a plain name:tag is accepted.
-        if model_name and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(:[A-Za-z0-9._-]{1,63})?$", model_name):
-            return web.json_response(
-                {"error": "modelName must be a plain name or name:tag"}, status=400)
-        ollama_url = _epe_normalize_ollama_url(body.get("ollamaUrl", "http://localhost:11434"))
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
-        if _u_err:
-            return web.json_response({"error": _u_err}, status=400)
-
-        if not model_name:
-            return web.json_response({"error": "Missing modelName"}, status=400)
-
-        response = web.StreamResponse()
-        response.headers["Content-Type"] = "application/x-ndjson"
-        await response.prepare(request)
-
-        try:
-            async with _epe_ollama_session() as session:
-                async with session.post(
-                    f"{ollama_url}/api/pull",
-                    json={"name": model_name, "stream": True},
-                    # Fifteen minutes, not an hour: long enough for a large
-                    # model on a slow link, short enough that a stuck pull
-                    # does not hold a streaming response open all afternoon.
-                    # No total ceiling at all. The plugin's own model list includes
-                    # 17 GB pulls, which a 900s total killed mid-transfer on
-                    # ordinary links. sock_read catches a STUCK pull instead —
-                    # a healthy pull streams progress lines continuously.
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=None, sock_connect=30,
-                                                  sock_read=300),
-                ) as resp:
-                    if resp.status != 200:
-                        # This branch did not exist: the body was streamed to
-                        # the browser as pull progress whatever the status was,
-                        # so an error page arrived as NDJSON garbage. With
-                        # allow_redirects=False above, a 3xx lands here too
-                        # rather than being followed with the request re-sent.
-                        _t = await _epe_text_capped(resp)
-                        logger.warning("epe_ollama_pull: Ollama HTTP %s: %s",
-                                       resp.status, _t[:200])
-                        await response.write(json.dumps(
-                            {"error": "Ollama returned HTTP %d" % resp.status}
-                        ).encode() + b"\n")
-                    else:
-                        async for line in resp.content:
-                            line = line.strip()
-                            if line:
-                                await response.write(line + b"\n")
-        except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
-            # The BROWSER went away, not Ollama. Writing an error line into a
-            # dead transport raises again, and that second raise escaped to
-            # the outer handler, which returned a web.json_response for a
-            # request whose StreamResponse was already prepared — a second
-            # response over a chunked body already on the wire. It also read
-            # as "Ollama could not be reached" in the log, sending anyone
-            # debugging a proxy to look in the wrong place.
-            return response
-        except Exception as e:
-            # `str(e)` here streamed "Cannot connect to host 192.168.1.50:11434
-            # ssl:default [Connect call failed …]" straight into the browser's
-            # NDJSON — the Ollama host, its port and the OS error text.
-            logger.warning("epe_ollama_pull: %s: %s", type(e).__name__, e)
-            _msg, _ = _epe_upstream_reason(e, "Ollama")
-            try:
-                await response.write(
-                    json.dumps({"error": _msg}).encode() + b"\n"
-                )
-            except (ConnectionResetError, ConnectionError):
-                return response
-
-        try:
-            await response.write_eof()
-        except (ConnectionResetError, ConnectionError):
-            pass
-        return response
-
-    except Exception as e:
-        logger.error(f"Error in epe_ollama_pull: {e}", exc_info=True)
-        # Past prepare() the response is committed. Handing aiohttp a second
-        # one for the same request is what left the browser's fetch promise
-        # unsettled, with the editor stuck in "streaming" until a reload. The
-        # generate proxy has carried this reasoning since round 14; its twin
-        # here did not.
-        try:
-            if response.prepared:
-                return response
-        except Exception:
-            pass
-        return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
-
-
-@routes.post("/epe/ollama/generate-image")
-@_epe_guard
-async def epe_ollama_generate_image(request):
-    """
-    Generate an image prompt from a URL using Ollama.
-    POST body: { "imageUrl": str, "ollamaModel": str, "ollamaUrl": str }
+    Generate an image prompt from a URL using an OpenAI-compatible vision endpoint.
+    POST body: { "imageUrl": str, "model": str, "apiUrl": str, "apiKey": str }
     Returns: { "prompt": str }
     """
     try:
@@ -4837,32 +4287,31 @@ async def epe_ollama_generate_image(request):
             return web.json_response(
                 {"error": "request body must be a JSON object"}, status=400)
         image_url  = _epe_s(body.get("imageUrl")).strip()
-        model_name = _epe_s(body.get("ollamaModel")).strip()
-        ollama_url = _epe_normalize_ollama_url(body.get("ollamaUrl", "http://localhost:11434"))
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
+        model_name = _epe_s(body.get("model") or body.get("ollamaModel")).strip()
+        api_url    = _epe_normalize_api_url(body.get("apiUrl") or "https://api.openai.com/v1")
+        api_key    = _epe_s(body.get("apiKey")).strip()
+        _u_err = await _epe_dns_check_msg(_epe_check_api_url, api_url)
         if _u_err:
             return web.json_response({"error": _u_err}, status=400)
 
         if not image_url:
             return web.json_response({"error": "Missing imageUrl"}, status=400)
         if not model_name:
-            return web.json_response({"error": "Missing ollamaModel"}, status=400)
+            return web.json_response({"error": "Missing model"}, status=400)
 
-        # Handle base64 data URLs (from EPE toolbar file upload) or remote URLs
-        img_b64 = ""
+        image_data_url = ""
         if image_url.startswith("data:"):
-            # data:image/...;base64,<data>
             try:
                 img_b64 = image_url.split(",", 1)[1]
             except IndexError:
                 return web.json_response({"error": "Invalid data URL"}, status=400)
             if len(img_b64) > _EPE_MAX_IMAGE_B64:
                 return web.json_response({"error": "Image too large"}, status=413)
+            image_data_url = image_url
         else:
             _m_err = await _epe_dns_check_msg(_epe_check_media_url, image_url)
             if _m_err:
                 return web.json_response({"error": _m_err}, status=400)
-            # Download and base64-encode the image
             try:
                 async with _epe_guarded_session() as session:
                     async with _epe_safe_get(
@@ -4874,75 +4323,84 @@ async def epe_ollama_generate_image(request):
                             return web.json_response(
                                 {"error": f"Image download failed (HTTP {resp.status})"}, status=502
                             )
+                        ct = (resp.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0].strip()
+                        if not ct.startswith("image/"):
+                            ct = "image/jpeg"
                         img_bytes = await _epe_read_capped(resp)
-                        # Up to 64 MB — encode in the pool, not on the loop.
                         img_b64 = await asyncio.get_running_loop().run_in_executor(
                             _EPE_POOL,
                             lambda: base64.b64encode(img_bytes).decode())
+                        image_data_url = f"data:{ct};base64,{img_b64}"
             except Exception as e:
-                # Was f"Image download error: {e}" — the image host, its port
-                # and the OS error text, in the browser. Oversize is a 413.
-                return _epe_upstream_error("epe_ollama_generate_image",
+                return _epe_upstream_error("epe_ai_generate_image",
                                            e, "The image host")
 
-        # Build Ollama message with image
         payload = {
-            "model":   model_name,
+            "model": model_name,
             "messages": [{
-                "role":    "user",
-                "content": _build_image_system_prompt(body.get("style"), body.get("lengthSlider"), body.get("focusSlider"), bool(body.get("styleOverride"))),
-                "images":  [img_b64],
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": _build_image_system_prompt(
+                            body.get("style"), body.get("lengthSlider"),
+                            body.get("focusSlider"), bool(body.get("styleOverride")),
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_data_url},
+                    },
+                ],
             }],
-            "stream":  False,
-            "options": {"temperature": 0.5, "num_ctx": 8192},
-            "think":   False,
+            "stream": False,
+            "temperature": 0.5,
+            "max_tokens": 1024,
         }
 
         result = ""
         try:
-            async with _epe_ollama_session() as session:
+            async with _epe_ai_session() as session:
                 async with session.post(
-                    f"{ollama_url}/api/chat",
+                    f"{api_url}/chat/completions",
                     json=payload,
+                    headers=_epe_ai_headers(api_key),
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=300),
                 ) as resp:
                     if resp.status != 200:
+                        err_body = await _epe_text_capped(resp)
                         return web.json_response(
-                            {"error": f"Ollama returned HTTP {resp.status}"}, status=502
+                            {"error": _epe_extract_upstream_error(err_body, resp.status)},
+                            status=502,
                         )
                     data   = await _epe_json_capped(resp)
                     result = _epe_message_content(data)
         except Exception as e:
-            # Was f"Ollama request error: {e}" — host, port and OS error text
-            # in the browser. A reply past the 32 MB JSON cap is a 413.
-            return _epe_upstream_error("epe_ollama_generate_image", e, "Ollama")
+            return _epe_upstream_error("epe_ai_generate_image", e, "API endpoint")
 
-        # Strip <think> blocks — if nothing remains, fall back to the first
-        # block's content. Linear scanners: the regexes these replace are
-        # quadratic on unbalanced tags and ran on the event loop.
         stripped = _epe_strip_think(result).strip()
         if not stripped:
             stripped = _epe_first_think_body(result).strip()
         result = stripped
 
         if not result:
-            return web.json_response({"error": "Ollama returned empty response"}, status=502)
+            return web.json_response({"error": "API endpoint returned empty response"}, status=502)
 
-        logger.info(f"epe_ollama_generate_image: success ({len(result)} chars)")
+        logger.info(f"epe_ai_generate_image: success ({len(result)} chars)")
         return web.json_response({"prompt": result})
 
     except Exception as e:
-        logger.error(f"Error in epe_ollama_generate_image: {e}", exc_info=True)
+        logger.error(f"Error in epe_ai_generate_image: {e}", exc_info=True)
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
-@routes.post("/epe/ollama/generate-video")
+@routes.post("/epe/ai/generate-video")
 @_epe_guard
-async def epe_ollama_generate_video(request):
+async def epe_ai_generate_video(request):
     """
-    Generate a video prompt from a video URL using Ollama (frames as images).
-    POST body: { "videoUrl": str, "ollamaModel": str, "ollamaUrl": str, "numFrames": int }
+    Generate a video prompt from a video URL using an OpenAI-compatible vision endpoint.
+    POST body: { "videoUrl": str, "model": str, "apiUrl": str, "apiKey": str, "numFrames": int }
     Returns: { "prompt": str }
     """
     try:
@@ -4952,28 +4410,24 @@ async def epe_ollama_generate_video(request):
                 {"error": "request body must be a JSON object"}, status=400)
         video_url  = _epe_s(body.get("videoUrl")).strip()
         if video_url.startswith("data:"):
-            # Not an exemption — a refusal. This route has no data: branch, so
-            # the URL went on to _epe_safe_get and came back "URL must be
-            # http(s)": safe, but by accident, and phrased as though a remote
-            # host had been rejected. /epe/ollama/generate-video-file is the
-            # route that takes inline video.
             return web.json_response(
                 {"error": "a data: URL is not accepted here — use "
-                          "/epe/ollama/generate-video-file"}, status=400)
+                          "/epe/ai/generate-video-file"}, status=400)
         if video_url:
             _m_err = await _epe_dns_check_msg(_epe_check_media_url, video_url)
             if _m_err:
                 return web.json_response({"error": _m_err}, status=400)
-        model_name = _epe_s(body.get("ollamaModel")).strip()
-        ollama_url = _epe_normalize_ollama_url(body.get("ollamaUrl", "http://localhost:11434"))
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
+        model_name = _epe_s(body.get("model") or body.get("ollamaModel")).strip()
+        api_url    = _epe_normalize_api_url(body.get("apiUrl") or "https://api.openai.com/v1")
+        api_key    = _epe_s(body.get("apiKey")).strip()
+        _u_err = await _epe_dns_check_msg(_epe_check_api_url, api_url)
         if _u_err:
             return web.json_response({"error": _u_err}, status=400)
 
         if not video_url:
             return web.json_response({"error": "Missing videoUrl"}, status=400)
         if not model_name:
-            return web.json_response({"error": "Missing ollamaModel"}, status=400)
+            return web.json_response({"error": "Missing model"}, status=400)
 
         # Download video into EPE's own scratch dir — see _epe_tmp_dir().
         # An orphan that resists the 5-retry unlink stays confined to a
@@ -5138,68 +4592,63 @@ async def epe_ollama_generate_video(request):
         if not frames_b64:
             return web.json_response({"error": "Could not extract frames from video"}, status=422)
 
-        logger.info(f"epe_ollama_generate_video: {len(frames_b64)} frames extracted, model={model_name}, num_ctx={max(16384, len(frames_b64) * 1200)}")
+        logger.info(f"epe_ai_generate_video: {len(frames_b64)} frames extracted, model={model_name}")
 
-        # Build Ollama message — frames in images array, prompt as content text
         frame_labels = "\n".join([f"[Frame {i+1} of {len(frames_b64)}]" for i in range(len(frames_b64))])
         content_text = f"These are {len(frames_b64)} evenly-spaced frames from a video clip:\n{frame_labels}\n\n{_build_video_system_prompt(body.get('style'), body.get('lengthSlider'), body.get('focusSlider'), bool(body.get('styleOverride')))}"
+        content_parts = [{"type": "text", "text": content_text}]
+        for b64 in frames_b64:
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
         payload = {
-            "model":   model_name,
-            "messages": [{
-                "role":    "user",
-                "content": content_text,
-                "images":  frames_b64,
-            }],
-            "stream":  False,
-            "options": {"temperature": 0.3, "num_ctx": max(16384, len(frames_b64) * 1200)},
-            "think":   False,
+            "model": model_name,
+            "messages": [{"role": "user", "content": content_parts}],
+            "stream": False,
+            "temperature": 0.3,
+            "max_tokens": 1024,
         }
 
         result = ""
         try:
-            async with _epe_ollama_session() as session:
+            async with _epe_ai_session() as session:
                 async with session.post(
-                    f"{ollama_url}/api/chat",
+                    f"{api_url}/chat/completions",
                     json=payload,
+                    headers=_epe_ai_headers(api_key),
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=300),
                 ) as resp:
                     if resp.status != 200:
                         err_body = await _epe_text_capped(resp)
-                        logger.warning(f"epe_ollama_generate_video: Ollama HTTP {resp.status}: {err_body[:200]}")
+                        logger.warning(f"epe_ai_generate_video: API HTTP {resp.status}: {err_body[:200]}")
                         return web.json_response(
-                            {"error": f"Ollama returned HTTP {resp.status}"}, status=502
+                            {"error": _epe_extract_upstream_error(err_body, resp.status)},
+                            status=502,
                         )
                     data   = await _epe_json_capped(resp)
                     result = _epe_message_content(data)
-                    logger.info(f"epe_ollama_generate_video: Ollama raw response length={len(result)}, done_reason={(data or {}).get('done_reason') if isinstance(data, dict) else None}, done={(data or {}).get('done') if isinstance(data, dict) else None}")
         except Exception as e:
-            return _epe_upstream_error("epe_ollama_generate_video", e, "Ollama")
+            return _epe_upstream_error("epe_ai_generate_video", e, "API endpoint")
 
-        # Strip <think> blocks — if nothing remains, fall back to the first
-        # block's content. Linear scanners: the regexes these replace are
-        # quadratic on unbalanced tags and ran on the event loop.
         stripped = _epe_strip_think(result).strip()
         if not stripped:
-            # Model output was entirely inside think tags.
             stripped = _epe_first_think_body(result).strip()
         result = stripped
 
         if not result:
-            return web.json_response({"error": "Ollama returned empty response"}, status=502)
+            return web.json_response({"error": "API endpoint returned empty response"}, status=502)
 
-        logger.info(f"epe_ollama_generate_video: success ({len(result)} chars)")
+        logger.info(f"epe_ai_generate_video: success ({len(result)} chars)")
         return web.json_response({"prompt": result})
 
     except Exception as e:
-        logger.error(f"Error in epe_ollama_generate_video: {e}", exc_info=True)
+        logger.error(f"Error in epe_ai_generate_video: {e}", exc_info=True)
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
-@routes.post("/epe/ollama/extract-frame")
+@routes.post("/epe/ai/extract-frame")
 @_epe_guard
-async def epe_ollama_extract_frame(request):
+async def epe_ai_extract_frame(request):
     """
     Extract the first frame from a video URL and return it as a base64 JPEG.
     POST body: { "videoUrl": str }
@@ -5212,14 +4661,9 @@ async def epe_ollama_extract_frame(request):
                 {"error": "request body must be a JSON object"}, status=400)
         video_url = _epe_s(body.get("videoUrl")).strip()
         if video_url.startswith("data:"):
-            # Not an exemption — a refusal. This route has no data: branch, so
-            # the URL went on to _epe_safe_get and came back "URL must be
-            # http(s)": safe, but by accident, and phrased as though a remote
-            # host had been rejected. /epe/ollama/generate-video-file is the
-            # route that takes inline video.
             return web.json_response(
                 {"error": "a data: URL is not accepted here — use "
-                          "/epe/ollama/generate-video-file"}, status=400)
+                          "/epe/ai/generate-video-file"}, status=400)
         if video_url:
             _m_err = await _epe_dns_check_msg(_epe_check_media_url, video_url)
             if _m_err:
@@ -5308,12 +4752,12 @@ async def epe_ollama_extract_frame(request):
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
-@routes.post("/epe/ollama/generate-video-file")
+@routes.post("/epe/ai/generate-video-file")
 @_epe_guard
-async def epe_ollama_generate_video_file(request):
+async def epe_ai_generate_video_file(request):
     """
     Generate a video prompt from a base64-encoded local video file.
-    POST body: { "videoData": "data:video/...;base64,...", "ollamaModel": str, "ollamaUrl": str }
+    POST body: { "videoData": "data:video/...;base64,...", "model": str, "apiUrl": str, "apiKey": str }
     Returns: { "prompt": str }
     """
     try:
@@ -5322,23 +4766,19 @@ async def epe_ollama_generate_video_file(request):
             return web.json_response(
                 {"error": "request body must be a JSON object"}, status=400)
         video_data = _epe_s(body.get("videoData")).strip()
-        # 400 MB was unreachable: ComfyUI's client_max_size refuses the
-        # request long before that, and request.json() has already read and
-        # decoded the whole body on the event loop by the time this runs. This
-        # ceiling can actually fire, and it is what the route can really
-        # handle — 32 MB of base64 is a ~24 MB clip.
         if len(video_data) > _EPE_MAX_VIDEO_DATA_B64:
             return web.json_response({"error": "Video too large"}, status=413)
-        model_name = _epe_s(body.get("ollamaModel")).strip()
-        ollama_url = _epe_normalize_ollama_url(body.get("ollamaUrl", "http://localhost:11434"))
-        _u_err = await _epe_dns_check_msg(_epe_check_ollama_url, ollama_url)
+        model_name = _epe_s(body.get("model") or body.get("ollamaModel")).strip()
+        api_url    = _epe_normalize_api_url(body.get("apiUrl") or "https://api.openai.com/v1")
+        api_key    = _epe_s(body.get("apiKey")).strip()
+        _u_err = await _epe_dns_check_msg(_epe_check_api_url, api_url)
         if _u_err:
             return web.json_response({"error": _u_err}, status=400)
 
         if not video_data:
             return web.json_response({"error": "Missing videoData"}, status=400)
         if not model_name:
-            return web.json_response({"error": "Missing ollamaModel"}, status=400)
+            return web.json_response({"error": "Missing model"}, status=400)
 
         # Decode and write off the event loop. ~300 MB of base64 is most of
         # a second to decode and as long again to write, and this route was
@@ -5501,49 +4941,52 @@ async def epe_ollama_generate_video_file(request):
 
         frame_labels = "\n".join([f"[Frame {i+1} of {len(frames_b64)}]" for i in range(len(frames_b64))])
         content_text = f"These are {len(frames_b64)} evenly-spaced frames from a video clip:\n{frame_labels}\n\n{_build_video_system_prompt(body.get('style'), body.get('lengthSlider'), body.get('focusSlider'), bool(body.get('styleOverride')))}"
+        content_parts = [{"type": "text", "text": content_text}]
+        for b64 in frames_b64:
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
 
         payload = {
-            "model":   model_name,
-            "messages": [{
-                "role":    "user",
-                "content": content_text,
-                "images":  frames_b64,
-            }],
-            "stream":  False,
-            "think":   False,
-            "options": {"temperature": 0.3, "num_ctx": max(16384, len(frames_b64) * 1200)},
+            "model": model_name,
+            "messages": [{"role": "user", "content": content_parts}],
+            "stream": False,
+            "temperature": 0.3,
+            "max_tokens": 1024,
         }
 
         result = ""
         try:
-            async with _epe_ollama_session() as session:
+            async with _epe_ai_session() as session:
                 async with session.post(
-                    f"{ollama_url}/api/chat",
+                    f"{api_url}/chat/completions",
                     json=payload,
+                    headers=_epe_ai_headers(api_key),
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=300),
                 ) as resp:
                     if resp.status != 200:
-                        return web.json_response({"error": f"Ollama returned HTTP {resp.status}"}, status=502)
+                        err_body = await _epe_text_capped(resp)
+                        return web.json_response(
+                            {"error": _epe_extract_upstream_error(err_body, resp.status)},
+                            status=502,
+                        )
                     data   = await _epe_json_capped(resp)
                     result = _epe_message_content(data)
         except Exception as e:
-            return _epe_upstream_error("epe_ollama_generate_video_file", e, "Ollama")
+            return _epe_upstream_error("epe_ai_generate_video_file", e, "API endpoint")
 
-        # Linear scanners — see _epe_strip_think.
         stripped = _epe_strip_think(result).strip()
         if not stripped:
             stripped = _epe_first_think_body(result).strip()
         result = stripped
 
         if not result:
-            return web.json_response({"error": "Ollama returned empty response"}, status=502)
+            return web.json_response({"error": "API endpoint returned empty response"}, status=502)
 
-        logger.info(f"epe_ollama_generate_video_file: success ({len(result)} chars)")
+        logger.info(f"epe_ai_generate_video_file: success ({len(result)} chars)")
         return web.json_response({"prompt": result})
 
     except Exception as e:
-        logger.error(f"Error in epe_ollama_generate_video_file: {e}", exc_info=True)
+        logger.error(f"Error in epe_ai_generate_video_file: {e}", exc_info=True)
         return web.json_response({"error": "Internal error — see the ComfyUI server log"}, status=500)
 
 
@@ -5591,39 +5034,9 @@ async def _epe_on_shutdown(_app=None):
             pass
 
 
-def _epe_reap_at_exit():
-    """Poll anything still in _EPE_SPAWNED so it is not left <defunct>.
-
-    _epe_reap_spawned runs only from _epe_try_start_ollama, i.e. only on the
-    NEXT auto-start attempt — which only happens when Ollama is found not
-    running. A spawn that exits immediately (the usual case: the port is
-    already bound) and is then followed by the user starting Ollama by hand is
-    never polled again, and stays a zombie for the life of the process.
-    """
-    try:
-        with _EPE_SPAWN_LOCK:
-            _epe_reap_spawned()
-    except Exception:
-        pass
-
-
 def _epe_atexit_cleanup():
     """Last resort: stop the pools so a stuck DNS thread cannot hold the
-    interpreter open. ComfyUI exits on KeyboardInterrupt without ever calling
-    runner.cleanup(), so neither aiohttp signal below is guaranteed to fire —
-    this one does. The pools ONLY: closing the aiohttp session is an await and
-    there is no running loop at atexit, so it cannot happen here.
-
-    And be honest about the pools too. CPython runs
-    threading._shutdown — which JOINS every non-daemon pool worker — BEFORE
-    it calls the atexit hooks, so by the time this runs the join has already
-    finished. Measured: with one DNS worker wedged for 15 s, this hook fires
-    at +14.70 s and finds the pool already shut down. `shutdown(wait=False,
-    cancel_futures=True)` drops QUEUED items, which is worth doing; it cannot
-    shorten a getaddrinfo already in flight. Making that true would mean not
-    using a ThreadPoolExecutor for uncancellable DNS at all."""
-    _epe_reap_at_exit()
-    # From the HOLDER, not from the module globals — see _epe_live_pools.
+    interpreter open."""
     for _pool in _epe_live_pools():
         try:
             _pool.shutdown(wait=False, cancel_futures=True)

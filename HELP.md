@@ -13,7 +13,7 @@
 
 ## Quick start
 
-**1.** Open **⚙ AI Setup** (title bar) and pick your Ollama model.  
+**1.** Open **⚙ AI Setup** (title bar) and configure your OpenAI-compatible API URL, API key, and model.  
 **2.** Under **Wireless targets**, click **+ Add target** and select your CLIP Text Encode node(s).  
 **3.** Write a rough idea in the editor.  
 **4.** Press **Enhance** — the AI expands it into a full, diffusion-ready prompt.  

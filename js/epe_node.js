@@ -1471,7 +1471,8 @@ function _epeApplyAestheticRotation(text, perCategory, styleId) {
 const _epeOllama = {
   // Default settings
   _defaults: {
-    url: "http://localhost:11434",
+    url: "https://api.openai.com/v1",
+    apiKey: "",
     model: "",
     expandPrompt: `You write image generation prompts for modern open-weight diffusion models (Flux 2, Qwen-Image, Z-Image, and similar). These models reward specificity and committed aesthetic choices, not keyword soup.
 
@@ -1994,15 +1995,17 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
     return out;
   },
 
-  // Check if Ollama is reachable
-  // Backend check: probes Ollama server-side (no browser CORS) and
-  // auto-starts a local Ollama if it isn't running yet.
-  async _backendCheck(url) {
+  // Backend check: probes OpenAI-compatible GET /models server-side (no browser CORS)
+  async _backendCheck(url, apiKey) {
     try {
-      const resp = await api.fetchApi("/epe/ollama/check", {
+      const s = this.getSettings();
+      const resp = await api.fetchApi("/epe/ai/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ollamaUrl: url || this.getSettings().url }),
+        body: JSON.stringify({
+          apiUrl: url || s.url,
+          apiKey: apiKey !== undefined ? apiKey : (s.apiKey || ""),
+        }),
         signal: AbortSignal.timeout(20000)
       });
       if (!resp.ok) return null;
@@ -2012,33 +2015,34 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
     }
   },
 
-  async checkConnection(url) {
-    const c = await this._backendCheck(url);
+  async checkConnection(url, apiKey) {
+    const c = await this._backendCheck(url, apiKey);
     return !!(c && c.running);
   },
 
   // Fetch available models (server-side via the backend — CORS-free)
-  async fetchModels(url) {
-    const c = await this._backendCheck(url);
-    return (c && c.installedModels) || [];
+  async fetchModels(url, apiKey) {
+    const c = await this._backendCheck(url, apiKey);
+    return (c && c.models) || [];
   },
 
-  // Generate text (non-streaming for simplicity)
+  // Generate text via OpenAI-compatible /chat/completions (streaming SSE)
   async generate(systemPrompt, userPrompt, opts = {}) {
     try {
       const out = await this._generateOnce(systemPrompt, userPrompt, opts);
       if (out && out.trim()) return out;
       // Empty response — retry once with a larger budget for thinking models.
       if (opts.onRetry) { try { opts.onRetry(); } catch (_e) {} }
+      const curMax = (opts.options && (opts.options.max_tokens || opts.options.num_predict)) || 0;
       return await this._generateOnce(systemPrompt, userPrompt,
-        { ...opts, onToken: null, options: { ...(opts.options || {}), num_predict: Math.max(1024, (opts.options && opts.options.num_predict) || 0) } });
+        { ...opts, onToken: null, options: { ...(opts.options || {}), max_tokens: Math.max(1024, curMax) } });
     } catch (e) {
       if (e && e.message === "__EPE_THINKING_TRUNCATED__") {
-        // Model burned its budget thinking — retry once at 1024 tokens.
         if (opts.onRetry) { try { opts.onRetry(); } catch (_e) {} }
+        const curMax = (opts.options && (opts.options.max_tokens || opts.options.num_predict)) || 0;
         try {
           const out2 = await this._generateOnce(systemPrompt, userPrompt,
-            { ...opts, onToken: null, options: { ...(opts.options || {}), num_predict: Math.max(1024, (opts.options && opts.options.num_predict) || 0) } });
+            { ...opts, onToken: null, options: { ...(opts.options || {}), max_tokens: Math.max(1024, curMax) } });
           if (out2 && out2.trim()) return out2;
         } catch (e2) {
           if (e2 && e2.message === "__EPE_THINKING_TRUNCATED__") {
@@ -2048,8 +2052,6 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
           }
           throw e2;
         }
-        // The retry returned empty without throwing — surface the friendly
-        // message, never the internal sentinel.
         const _f2 = new Error("The model spent its whole response thinking. Try a non-thinking model, or increase Length.");
         _f2.thinking = e.thinking || "";
         throw _f2;
@@ -2060,29 +2062,19 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
 
   async _generateOnce(systemPrompt, userPrompt, opts = {}) {
     const settings = this.getSettings();
-    // Route through the ComfyUI backend so the browser never talks to Ollama
-    // directly (avoids CORS when ComfyUI is opened from a non-localhost URL).
-    const url = "/epe/ollama/generate";
+    const url = "/epe/ai/generate";
     const model = opts.model || settings.model;
     if (!model) throw new Error("No model selected");
-    
-    // Create a combined abort: user cancel OR timeout (120s)
+
     const timeoutMs = 120000;
     const controller = new AbortController();
     let timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-    // If external signal provided, link it. Held so it can be detached: the
-    // caller's controller outlives this call, and the retry re-uses the same
-    // signal, so an un-removed listener accumulated one abort target per
-    // attempt and kept this whole closure alive with it.
     let _extAbort = null;
     if (opts.signal) {
       _extAbort = () => controller.abort();
       opts.signal.addEventListener("abort", _extAbort);
     }
-    // Every exit — success, failure, abort — runs this. The success paths
-    // used to leave the last armed timer running, so a finished request
-    // could abort a controller a later caller was still holding.
     const _finishTimers = () => {
       clearTimeout(timeoutId);
       if (_extAbort && opts.signal) {
@@ -2090,60 +2082,65 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
         _extAbort = null;
       }
     };
-    
-    const onToken = opts.onToken || null; // callback(partialText) for streaming UI
-    
+
+    const onToken = opts.onToken || null;
+
     try {
-      const body = {
-          ollamaUrl: settings.url,
-          model: model,
-          system: systemPrompt,
-          prompt: userPrompt,
-          stream: true,
-          keep_alive: (opts.keep_alive !== undefined) ? opts.keep_alive : 0,
-          think: false,
-          options: {
-            temperature: opts.temperature || 0.7,
-            // forward any extra Ollama options (top_p, top_k, num_predict,
-            // min_p, seed, repeat_penalty, repeat_last_n) supplied by callers.
-            // Spread comes last so option fields here override the temperature
-            // default above when the caller provides their own.
-            ...(opts.options || {}),
-          }
-      };
+      const o = opts.options || {};
+      const messages = [];
+      if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
       if (opts.images && opts.images.length > 0) {
-        body.images = opts.images;
+        const parts = [{ type: "text", text: userPrompt || "" }];
+        for (const img of opts.images) {
+          const imgUrl = img.startsWith("data:") ? img : `data:image/jpeg;base64,${img}`;
+          parts.push({ type: "image_url", image_url: { url: imgUrl } });
+        }
+        messages.push({ role: "user", content: parts });
+      } else {
+        messages.push({ role: "user", content: userPrompt || "" });
       }
+
+      const body = {
+        apiUrl: settings.url,
+        apiKey: settings.apiKey || "",
+        model: model,
+        messages: messages,
+        stream: true,
+        temperature: o.temperature !== undefined ? o.temperature : (opts.temperature || 0.7),
+      };
+      if (o.top_p !== undefined) body.top_p = o.top_p;
+      if (o.max_tokens !== undefined) body.max_tokens = o.max_tokens;
+      else if (o.num_predict !== undefined) body.max_tokens = o.num_predict;
+      if (o.presence_penalty !== undefined) body.presence_penalty = o.presence_penalty;
+      if (o.seed !== undefined && o.seed >= 0) body.seed = o.seed;
+
       const resp = await api.fetchApi(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         signal: controller.signal
       });
-      
+
       if (!resp.ok) {
         clearTimeout(timeoutId);
         const errText = await resp.text().catch(() => "");
-        throw new Error(`Ollama error ${resp.status}: ${errText}`);
+        let msg = errText;
+        try {
+          const j = JSON.parse(errText);
+          if (j && j.error) msg = typeof j.error === "string" ? j.error : (j.error.message || errText);
+        } catch (_e) {}
+        throw new Error(`API error ${resp.status}: ${msg}`);
       }
-      
-      // Stream NDJSON response
+
+      // Stream SSE response
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let fullResponse = "";
       let fullThinking = "";
       let buffer = "";
 
-      // Some thinking-capable models (e.g. qwen3-vl) ignore think:false and put
-      // their answer in the separate "thinking" field, leaving "response" empty.
-      // If that happens, fall back to any answer that follows a </think> marker
-      // in the thinking stream, or the cleaned thinking text itself.
       const _fromThinking = () => {
         if (!fullThinking) return "";
-        // Only trust thinking output if the model actually finished reasoning
-        // (emitted </think>) and wrote an answer after it. An unterminated
-        // thinking stream means the token budget ran out mid-thought — signal
-        // that so the caller can retry with a larger budget.
         if (/<\/think>/i.test(fullThinking)) {
           const after = fullThinking.split(/<\/think>/i).pop();
           if (after && after.trim()) return after;
@@ -2153,87 +2150,72 @@ Output ONLY the full revised prompt. No preamble, no quotes around it, no commen
         throw _err;
       };
 
+      const _handleSseLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(":")) return false;
+        const payload = line.startsWith("data:") ? line.slice(5).trim() : line;
+        if (!payload) return false;
+        if (payload === "[DONE]") return true;
+        try {
+          const chunk = JSON.parse(payload);
+          if (chunk.error) {
+            const em = typeof chunk.error === "string" ? chunk.error : (chunk.error.message || "API error");
+            throw new Error(em);
+          }
+          const choice = chunk.choices && chunk.choices[0];
+          const delta = choice && choice.delta;
+          const content = (delta && delta.content) || (choice && choice.message && choice.message.content) || "";
+          const reasoning = (delta && (delta.reasoning_content || delta.reasoning)) || "";
+          if (content) {
+            fullResponse += content;
+            if (onToken) onToken(fullResponse);
+          }
+          if (reasoning) fullThinking += reasoning;
+          if (choice && choice.finish_reason && !fullResponse && fullThinking) {
+            // Let loop finish or fall back at end
+          }
+        } catch (e) {
+          if (e && e.message && !/JSON/i.test(e.message)) throw e;
+        }
+        return false;
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        
-        // Reset the timeout on each chunk: the model is actively
-        // generating. Clearing without re-arming — which is what this did —
-        // left a model that stalled after its first token hanging forever,
-        // with no timeout left to fire and nothing to resolve the promise.
+
         clearTimeout(timeoutId);
         timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-        
+
         buffer += decoder.decode(value, { stream: true });
-        
-        // Parse complete JSON lines from buffer
         const lines = buffer.split("\n");
-        buffer = lines.pop() || ""; // keep incomplete last line
-        
+        buffer = lines.pop() || "";
+
         for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const chunk = JSON.parse(line);
-            if (chunk.response) {
-              fullResponse += chunk.response;
-              if (onToken) onToken(fullResponse);
-            }
-            if (chunk.thinking) fullThinking += chunk.thinking;
-            if (chunk.done) {
-              return fullResponse.trim() ? fullResponse : _fromThinking();
-            }
-          } catch (e) { /* skip malformed JSON lines */ }
+          if (_handleSseLine(line)) {
+            return fullResponse.trim() ? fullResponse : _fromThinking();
+          }
         }
       }
-      
-      // Process any remaining buffer
+
       if (buffer.trim()) {
-        try {
-          const chunk = JSON.parse(buffer);
-          if (chunk.response) fullResponse += chunk.response;
-          if (chunk.thinking) fullThinking += chunk.thinking;
-        } catch (e) { /* ignore */ }
+        _handleSseLine(buffer);
       }
-      
+
       return fullResponse.trim() ? fullResponse : _fromThinking();
     } catch (e) {
       throw e;
     } finally {
-      // A `finally`, not a call on each exit path: the streaming loop
-      // RETURNS from inside the try the moment it sees chunk.done, which is
-      // how essentially every successful generation ends. Calling
-      // _finishTimers only on the trailing return missed that path entirely
-      // and left a 120s abort timer armed, plus the caller's abort listener
-      // attached — the exact accumulation this was added to stop.
       _finishTimers();
     }
   },
 
-  // Unload model from VRAM/RAM
-  async unloadModel() {
-    try {
-      const settings = this.getSettings();
-      if (!settings.model) return;
-      await api.fetchApi("/epe/ollama/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ollamaUrl: settings.url,
-          model: settings.model,
-          keep_alive: 0
-        }),
-        signal: AbortSignal.timeout(5000)
-      });
-    } catch (e) {
-      // Silently fail — cleanup is best-effort
-    }
-  }
+  // No-op for hosted OpenAI-compatible endpoints
+  async unloadModel() {}
 };
 
-// ── Ollama Vision ────────────────────────────────────────────────────────────
+// ── AI Vision ────────────────────────────────────────────────────────────────
 const _epeOllamaVision = {
-
-  _ollamaUrl: "http://localhost:11434",
 
   // Style bridge — updated by the editor's style strip; sent with every
   // vision request so the server can style-filter its pool and apply the
@@ -2371,36 +2353,31 @@ const _epeOllamaVision = {
   },
   async check() {
     try {
-      const resp = await api.fetchApi("/epe/ollama/check", {
+      const s = _epeOllama.getSettings();
+      const resp = await api.fetchApi("/epe/ai/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ollamaUrl: this._ollamaUrl }),
+        body: JSON.stringify({ apiUrl: s.url, apiKey: s.apiKey || "" }),
       });
       if (!resp.ok) return null;
       return await resp.json();
     } catch(e) { return null; }
   },
 
-  // Show "Ollama not running" panel in the AI panel area.
+  // Show "AI Endpoint Not Configured" panel in the AI panel area.
   showNotRunning(showAiPanel, hideAiPanel) {
     const wrap = document.createElement("div");
     wrap.style.cssText = "padding:14px 16px;display:flex;flex-direction:column;gap:10px;";
 
     const title = document.createElement("div");
     title.style.cssText = "color:#6db8e8;font-size:11px;font-weight:600;";
-    title.textContent = "⚠ Ollama Not Running";
+    title.textContent = "⚠ AI Endpoint Not Configured";
 
     const msg = document.createElement("div");
     msg.style.cssText = "color:#8a9aac;font-size:10px;line-height:1.6;";
     msg.innerHTML =
-      "Ollama must be running to use Image/Video to Prompt.<br><br>" +
-      "<b style='color:#c2cddb;'>To install:</b> Visit <a href='https://ollama.com' target='_blank' " +
-      "style='color:#8ab4f8;'>ollama.com</a> and download for your platform.<br><br>" +
-      "<b style='color:#c2cddb;'>To start:</b> Run <code style='background:#1c2431;padding:1px 5px;" +
-      "border-radius:3px;font-size:10px;'>ollama serve</code> in a terminal, " +
-      "then pull a model:<br>" +
-      "<code style='background:#1c2431;padding:1px 5px;border-radius:3px;font-size:10px;'>" +
-      "ollama pull qwen3.5:4b</code>";
+      "An OpenAI-compatible API endpoint and vision-capable model are required for Image/Video to Prompt.<br><br>" +
+      "Open <b style='color:#c2cddb;'>⚙ AI Setup</b> from the toolbar to set your <b style='color:#c2cddb;'>API Base URL</b>, <b style='color:#c2cddb;'>API Key</b>, and <b style='color:#c2cddb;'>Model</b> (e.g. <code style='background:#1c2431;padding:1px 5px;border-radius:3px;font-size:10px;'>gpt-4o-mini</code>).";
 
     const dismissBtn = document.createElement("button");
     dismissBtn.textContent = "Dismiss";
@@ -2493,37 +2470,7 @@ const _epeOllamaVision = {
           // another node cannot retag a pull already in flight.
           _pickerSelf._pullTake(pullCtrl, _pickerOwner);
           try {
-            const pullResp = await api.fetchApi("/epe/ollama/pull", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ modelName: m.name, ollamaUrl: this._ollamaUrl }),
-              signal: pullCtrl.signal,
-            });
-            const reader = pullResp.body.getReader();
-            const dec = new TextDecoder();
-            // Incremental: a status line split across two chunks used to be
-            // parsed as two broken halves and silently dropped.
-            let buf = "";
-            let pullErr = null;
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buf += dec.decode(value, { stream: true });
-              const lines = buf.split("\n");
-              buf = lines.pop() || "";
-              for (const line of lines) {
-                if (!line.trim()) continue;
-                try {
-                  const d = JSON.parse(line);
-                  if (d.status) {
-                    const pct = d.total ? Math.round((d.completed||0)/d.total*100)+"%" : "";
-                    sub.textContent = d.status + (pct ? " " + pct : "");
-                  }
-                  if (d.error) { pullErr = d.error; break; }
-                } catch(e) {}
-              }
-              if (pullErr) break;
-            }
+            throw new Error("Model pulling is not supported for OpenAI-compatible endpoints. Select an available model in AI Setup.");
             if (pullErr) {
               // Leave the row usable: it used to return with onclick already
               // nulled, so a transient failure made the model unpickable.
@@ -2685,11 +2632,12 @@ const _epeOllamaVision = {
     showAiPanel(wrap);
 
     try {
+      const s = _epeOllama.getSettings();
       const signal = this._abortPrevious(_visionOwner);
-      const resp = await api.fetchApi("/epe/ollama/generate-image", {
+      const resp = await api.fetchApi("/epe/ai/generate-image", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageUrl, ollamaModel: modelName, ollamaUrl: this._ollamaUrl, ..._visionBridge }),
+        body: JSON.stringify({ imageUrl, model: modelName, apiUrl: s.url, apiKey: s.apiKey || "", ..._visionBridge }),
         signal,
       });
       if (cancelled) return;
@@ -2700,9 +2648,9 @@ const _epeOllamaVision = {
       if (!cancelled && e.name !== "AbortError") {
         status.style.color = "#c88";
         status.textContent = e.message === "Failed to fetch"
-          ? "Connection lost — Ollama may still be processing a previous request. Please wait a moment and try again."
-          : e.message === "Ollama returned empty response"
-          ? "The model returned an empty response. If you used AI Setup, make sure a vision-capable model is selected (e.g. llava, moondream, qwen-vl)."
+          ? "Connection lost — please wait a moment and try again."
+          : e.message === "API endpoint returned empty response"
+          ? "The model returned an empty response. Make sure a vision-capable model is selected in AI Setup (e.g. gpt-4o-mini)."
           : "Error: " + e.message;
         cancelBtn.textContent = "Dismiss";
       }
@@ -2777,11 +2725,12 @@ const _epeOllamaVision = {
     showAiPanel(wrap);
 
     try {
+      const s = _epeOllama.getSettings();
       const signal = this._abortPrevious(_visionOwner);
-      const resp = await api.fetchApi("/epe/ollama/generate-image", {
+      const resp = await api.fetchApi("/epe/ai/generate-image", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageUrl: base64Full, ollamaModel: modelName, ollamaUrl: this._ollamaUrl, ..._visionBridge }),
+        body: JSON.stringify({ imageUrl: base64Full, model: modelName, apiUrl: s.url, apiKey: s.apiKey || "", ..._visionBridge }),
         signal,
       });
       if (cancelled) return;
@@ -2792,9 +2741,9 @@ const _epeOllamaVision = {
       if (!cancelled && e.name !== "AbortError") {
         status.style.color = "#c88";
         status.textContent = e.message === "Failed to fetch"
-          ? "Connection lost — Ollama may still be processing a previous request. Please wait a moment and try again."
-          : e.message === "Ollama returned empty response"
-          ? "The model returned an empty response. If you used AI Setup, make sure a vision-capable model is selected (e.g. llava, moondream, qwen-vl)."
+          ? "Connection lost — please wait a moment and try again."
+          : e.message === "API endpoint returned empty response"
+          ? "The model returned an empty response. Make sure a vision-capable model is selected in AI Setup (e.g. gpt-4o-mini)."
           : "Error: " + e.message;
         cancelBtn.textContent = "Dismiss";
       }
@@ -2855,11 +2804,12 @@ const _epeOllamaVision = {
     showAiPanel(wrap);
 
     try {
+      const s = _epeOllama.getSettings();
       const signal = this._abortPrevious(_visionOwner);
-      const resp = await api.fetchApi("/epe/ollama/generate-video", {
+      const resp = await api.fetchApi("/epe/ai/generate-video", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ videoUrl, ollamaModel: modelName, ollamaUrl: this._ollamaUrl, ..._visionBridge }),
+        body: JSON.stringify({ videoUrl, model: modelName, apiUrl: s.url, apiKey: s.apiKey || "", ..._visionBridge }),
         signal,
       });
       if (cancelled) return;
@@ -2870,9 +2820,9 @@ const _epeOllamaVision = {
       if (!cancelled && e.name !== "AbortError") {
         status.style.color = "#c88";
         status.textContent = e.message === "Failed to fetch"
-          ? "Connection lost — Ollama may still be processing a previous request. Please wait a moment and try again."
-          : e.message === "Ollama returned empty response"
-          ? "The model returned an empty response. If you used AI Setup, make sure a vision-capable model is selected (e.g. llava, moondream, qwen-vl)."
+          ? "Connection lost — please wait a moment and try again."
+          : e.message === "API endpoint returned empty response"
+          ? "The model returned an empty response. Make sure a vision-capable model is selected in AI Setup (e.g. gpt-4o-mini)."
           : "Error: " + e.message;
         cancelBtn.textContent = "Dismiss";
       }
@@ -2901,132 +2851,118 @@ const _epeOllamaVision = {
   // source: imageUrl string | File object | videoUrl string
   // actions: optional { onFavorites, onSnippets, onEnhance, onVariation }
   async run(mode, source, showAiPanel, hideAiPanel, onResult, actions) {
-    // Captured HERE, on the synchronous path from the editor's own click
-    // handler, which called claim() immediately before. Everything below runs
-    // after `await this.check()` and after showModelPicker awaits the user's
-    // click — by which point another editor may have claimed the singleton.
-    // Reading this._owner / this._styleBridge down there is what let node B's
-    // style decide how node A captioned, and let node B's run abort node A's.
     const _ctx = { owner: this._owner, bridge: this._styleBridge };
-    const check = await this.check();
-    if (!check || !check.running) {
+    const s = _epeOllama.getSettings();
+    const modelName = (s.model || "").trim();
+    if (!s.url || !modelName) {
       this.showNotRunning(showAiPanel, hideAiPanel);
       return;
     }
 
-    this.showModelPicker(check.knownModels, check.installedModels, showAiPanel, hideAiPanel, async (modelName) => {
-      if (mode === "image-url") {
-        await this.generateImage(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
-          this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
-        }, _ctx);
-      } else if (mode === "image-file") {
-        await this.generateImageFromFile(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
-          this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
-        }, _ctx);
-      } else if (mode === "video-frame") {
-        // Extract first frame from video, then run image-to-prompt on it
-        const status = showAiPanel && (() => {
-          const wrap = document.createElement("div");
-          wrap.style.cssText = "padding:12px 14px;display:flex;flex-direction:column;gap:8px;";
-          const hdr = document.createElement("div");
-          hdr.style.cssText = "color:#6db8e8;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;";
-          hdr.textContent = "\uD83D\uDDBC Extracting frame\u2026";
-          const st = document.createElement("div");
-          st.style.cssText = "color:#8a9aac;font-size:10px;";
-          st.textContent = "downloading and processing video\u2026";
-          wrap.appendChild(hdr);
-          wrap.appendChild(st);
-          showAiPanel(wrap);
-          return st;
-        })();
-        try {
-          const signal = this._abortPrevious(_ctx.owner);
-          const frameResp = await api.fetchApi("/epe/ollama/extract-frame", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ videoUrl: source }),
-            signal,
-          });
-          const frameData = await frameResp.json();
-          if (frameData.error) throw new Error(frameData.error);
-          const dataUrl = "data:image/jpeg;base64," + frameData.frameB64;
-          await this.generateImageFromFile(
-            { name: "frame.jpg", _dataUrl: dataUrl },
-            modelName, showAiPanel, hideAiPanel,
-            (prompt) => { this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions); },
-            _ctx
-          );
-        } catch(e) {
-          if (e.name !== "AbortError") {
-            if (status) { status.style.color = "#c88"; status.textContent = "Error: " + e.message; }
-          }
+    if (mode === "image-url") {
+      await this.generateImage(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
+        this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
+      }, _ctx);
+    } else if (mode === "image-file") {
+      await this.generateImageFromFile(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
+        this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
+      }, _ctx);
+    } else if (mode === "video-frame") {
+      const status = showAiPanel && (() => {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "padding:12px 14px;display:flex;flex-direction:column;gap:8px;";
+        const hdr = document.createElement("div");
+        hdr.style.cssText = "color:#6db8e8;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;";
+        hdr.textContent = "\uD83D\uDDBC Extracting frame\u2026";
+        const st = document.createElement("div");
+        st.style.cssText = "color:#8a9aac;font-size:10px;";
+        st.textContent = "downloading and processing video\u2026";
+        wrap.appendChild(hdr);
+        wrap.appendChild(st);
+        showAiPanel(wrap);
+        return st;
+      })();
+      try {
+        const signal = this._abortPrevious(_ctx.owner);
+        const frameResp = await api.fetchApi("/epe/ai/extract-frame", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ videoUrl: source }),
+          signal,
+        });
+        const frameData = await frameResp.json();
+        if (frameData.error) throw new Error(frameData.error);
+        const dataUrl = "data:image/jpeg;base64," + frameData.frameB64;
+        await this.generateImageFromFile(
+          { name: "frame.jpg", _dataUrl: dataUrl },
+          modelName, showAiPanel, hideAiPanel,
+          (prompt) => { this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions); },
+          _ctx
+        );
+      } catch(e) {
+        if (e.name !== "AbortError") {
+          if (status) { status.style.color = "#c88"; status.textContent = "Error: " + e.message; }
         }
-      } else if (mode === "video-file") {
-        // Local video file — read as base64 and send to generate-video-file endpoint
-        const status = (() => {
-          const wrap = document.createElement("div");
-          wrap.style.cssText = "padding:12px 14px;display:flex;flex-direction:column;gap:8px;";
-          const hdr = document.createElement("div");
-          hdr.style.cssText = "color:#6db8e8;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;";
-          hdr.textContent = "\uD83C\uDFAC Analyzing video\u2026";
-          const st = document.createElement("div");
-          st.style.cssText = "color:#8a9aac;font-size:10px;";
-          st.textContent = "downloading and processing video\u2026";
-          const note = document.createElement("div");
-          note.style.cssText = "color:#4e5c6e;font-size:9px;";
-          note.textContent = "Processing time varies depending on your VRAM, RAM, CPU, and the model you choose.";
-          const cancelBtn = document.createElement("button");
-          cancelBtn.textContent = "Cancel";
-          cancelBtn.style.cssText = "align-self:flex-end;background:#1c2431;border:1px solid rgba(255,255,255,0.08);border-radius:4px;color:#9aaaba;padding:3px 12px;cursor:pointer;font-size:11px;";
-          // See the note on the other Cancel handlers: captured here so this
-          // button can only abort its own panel's run.
-          const _visionOwner = _ctx.owner;
-          let cancelled = false;
-          cancelBtn.onclick = () => {
-      cancelled = true;
-      // Hiding the panel is not cancelling. The controller was created for
-      // exactly this and never used, so Ollama kept generating and the next
-      // attempt met "may still be processing a previous request".
-      try { this._abortOwn(_visionOwner); } catch (_e) {}
-      hideAiPanel();
-    };
-          wrap.appendChild(hdr); wrap.appendChild(st); wrap.appendChild(note); wrap.appendChild(cancelBtn);
-          showAiPanel(wrap);
-          return { st, cancelled: () => cancelled };
-        })();
-        try {
-          const base64Full = await new Promise((res, rej) => {
-            const r = new FileReader();
-            r.onload = () => res(r.result);
-            r.onerror = () => rej(new Error("Read failed"));
-            r.readAsDataURL(source);
-          });
-          if (status.cancelled()) return;
-          const signal = this._abortPrevious(_ctx.owner);
-          const resp = await api.fetchApi("/epe/ollama/generate-video-file", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ videoData: base64Full, ollamaModel: modelName, ollamaUrl: this._ollamaUrl, ...this._bridgeFor(_ctx) }),
-            signal,
-          });
-          if (status.cancelled()) return;
-          const data = await resp.json();
-          if (data.error) throw new Error(data.error);
-          this.showResult(data.prompt, showAiPanel, hideAiPanel, onResult, actions);
-        } catch(e) {
-          if (e.name !== "AbortError" && !status.cancelled()) {
-            status.st.style.color = "#c88";
-            status.st.textContent = e.message === "Failed to fetch"
-              ? "Connection lost — Ollama may still be processing a previous request. Please wait a moment and try again."
-              : "Error: " + e.message;
-          }
-        }
-      } else if (mode === "video") {
-        await this.generateVideo(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
-          this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
-        }, _ctx);
       }
-    }, _ctx.owner);
+    } else if (mode === "video-file") {
+      const status = (() => {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "padding:12px 14px;display:flex;flex-direction:column;gap:8px;";
+        const hdr = document.createElement("div");
+        hdr.style.cssText = "color:#6db8e8;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;";
+        hdr.textContent = "\uD83C\uDFAC Analyzing video\u2026";
+        const st = document.createElement("div");
+        st.style.cssText = "color:#8a9aac;font-size:10px;";
+        st.textContent = "downloading and processing video\u2026";
+        const note = document.createElement("div");
+        note.style.cssText = "color:#4e5c6e;font-size:9px;";
+        note.textContent = `Sending frames to ${modelName}\u2026`;
+        const cancelBtn = document.createElement("button");
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.style.cssText = "align-self:flex-end;background:#1c2431;border:1px solid rgba(255,255,255,0.08);border-radius:4px;color:#9aaaba;padding:3px 12px;cursor:pointer;font-size:11px;";
+        const _visionOwner = _ctx.owner;
+        let cancelled = false;
+        cancelBtn.onclick = () => {
+          cancelled = true;
+          try { this._abortOwn(_visionOwner); } catch (_e) {}
+          hideAiPanel();
+        };
+        wrap.appendChild(hdr); wrap.appendChild(st); wrap.appendChild(note); wrap.appendChild(cancelBtn);
+        showAiPanel(wrap);
+        return { st, cancelled: () => cancelled };
+      })();
+      try {
+        const base64Full = await new Promise((res, rej) => {
+          const r = new FileReader();
+          r.onload = () => res(r.result);
+          r.onerror = () => rej(new Error("Read failed"));
+          r.readAsDataURL(source);
+        });
+        if (status.cancelled()) return;
+        const signal = this._abortPrevious(_ctx.owner);
+        const resp = await api.fetchApi("/epe/ai/generate-video-file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ videoData: base64Full, model: modelName, apiUrl: s.url, apiKey: s.apiKey || "", ...this._bridgeFor(_ctx) }),
+          signal,
+        });
+        if (status.cancelled()) return;
+        const data = await resp.json();
+        if (data.error) throw new Error(data.error);
+        this.showResult(data.prompt, showAiPanel, hideAiPanel, onResult, actions);
+      } catch(e) {
+        if (e.name !== "AbortError" && !status.cancelled()) {
+          status.st.style.color = "#c88";
+          status.st.textContent = e.message === "Failed to fetch"
+            ? "Connection lost — please wait a moment and try again."
+            : "Error: " + e.message;
+        }
+      }
+    } else if (mode === "video") {
+      await this.generateVideo(source, modelName, showAiPanel, hideAiPanel, (prompt) => {
+        this.showResult(prompt, showAiPanel, hideAiPanel, onResult, actions);
+      }, _ctx);
+    }
   },
 };
 
@@ -5456,12 +5392,12 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           const urlRow = document.createElement("div");
           urlRow.style.cssText = "display: flex; align-items: center; gap: 6px;";
           const urlLabel = document.createElement("label");
-          urlLabel.textContent = "Ollama URL";
+          urlLabel.textContent = "API URL";
           urlLabel.style.cssText = labelStyle + "margin: 0; white-space: nowrap; min-width: 70px;";
           const urlInput = document.createElement("input");
           urlInput.type = "text";
           urlInput.value = s.url;
-          urlInput.placeholder = "http://localhost:11434";
+          urlInput.placeholder = "https://api.openai.com/v1";
           urlInput.style.cssText = fieldStyle + "flex: 1;";
           const testBtn = document.createElement("button");
           testBtn.textContent = "Test";
@@ -5475,6 +5411,21 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           urlRow.appendChild(testBtn);
           urlRow.appendChild(statusDot);
           aiSettingsPanel.appendChild(urlRow);
+
+          // API Key row
+          const keyRow = document.createElement("div");
+          keyRow.style.cssText = "display: flex; align-items: center; gap: 6px;";
+          const keyLabel = document.createElement("label");
+          keyLabel.textContent = "API Key";
+          keyLabel.style.cssText = labelStyle + "margin: 0; white-space: nowrap; min-width: 70px;";
+          const keyInput = document.createElement("input");
+          keyInput.type = "password";
+          keyInput.value = s.apiKey || "";
+          keyInput.placeholder = "sk-... (stored in browser localStorage)";
+          keyInput.style.cssText = fieldStyle + "flex: 1;";
+          keyRow.appendChild(keyLabel);
+          keyRow.appendChild(keyInput);
+          aiSettingsPanel.appendChild(keyRow);
           
           // Model row
           const modelRow = document.createElement("div");
@@ -5482,27 +5433,24 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           const modelLabel = document.createElement("label");
           modelLabel.textContent = "Model";
           modelLabel.style.cssText = labelStyle + "margin: 0; white-space: nowrap; min-width: 70px;";
-          const modelSelect = document.createElement("select");
-          modelSelect.style.cssText = fieldStyle + "flex: 1; cursor: pointer;";
-          const defaultOpt = document.createElement("option");
-          defaultOpt.value = "";
-          defaultOpt.textContent = "— Click Test to load models —";
-          modelSelect.appendChild(defaultOpt);
-          if (s.model) {
-            const savedOpt = document.createElement("option");
-            savedOpt.value = s.model;
-            savedOpt.textContent = s.model;
-            savedOpt.selected = true;
-            modelSelect.appendChild(savedOpt);
-          }
+          const modelListId = "epe-models-" + Math.random().toString(36).slice(2, 8);
+          const modelDatalist = document.createElement("datalist");
+          modelDatalist.id = modelListId;
+          const modelInput = document.createElement("input");
+          modelInput.type = "text";
+          modelInput.setAttribute("list", modelListId);
+          modelInput.value = s.model || "";
+          modelInput.placeholder = "e.g. gpt-4o-mini (or click ↻ to list)";
+          modelInput.style.cssText = fieldStyle + "flex: 1;";
           const refreshModelsBtn = document.createElement("button");
           refreshModelsBtn.textContent = "↻";
-          refreshModelsBtn.title = "Refresh model list";
+          refreshModelsBtn.title = "Fetch models from /models";
           refreshModelsBtn.style.cssText = toolBtnStyle + "font-size: 13px; padding: 2px 8px;";
           toolBtnHover(refreshModelsBtn);
           
           modelRow.appendChild(modelLabel);
-          modelRow.appendChild(modelSelect);
+          modelRow.appendChild(modelInput);
+          modelRow.appendChild(modelDatalist);
           modelRow.appendChild(refreshModelsBtn);
           aiSettingsPanel.appendChild(modelRow);
           
@@ -5661,21 +5609,15 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           aiSettingsPanel.appendChild(verFoot);
 
           // --- Event handlers ---
-          const populateModels = async (url) => {
+          const populateModels = async (url, apiKey) => {
             statusDot.style.background = "#ca0";
             testBtn.textContent = "...";
-            // Ask the backend to ensure Ollama is up first — it will auto-start
-            // a local Ollama if it isn't running. Returns { running, autoStart }.
             let ensured = null;
             try {
-              // Bounded like the sibling _backendCheck — a hung socket
-              // must not leave the version footer at "checking…" forever
-              // (its purpose is bug-report visibility, so it MUST resolve
-              // one way or another).
-              const r = await api.fetchApi("/epe/ollama/check", {
+              const r = await api.fetchApi("/epe/ai/check", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ ollamaUrl: url }),
+                body: JSON.stringify({ apiUrl: url, apiKey: apiKey || "" }),
                 signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout)
                   ? AbortSignal.timeout(20000) : undefined,
               });
@@ -5688,82 +5630,37 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
                 verFoot.textContent = "EPE — version unknown";
               }
             } catch (_e) {}
-            const connected = (ensured && ensured.running) || await _epeOllama.checkConnection(url);
+            const connected = !!(ensured && ensured.running);
             if (connected) {
               statusDot.style.background = "#4c4";
               testBtn.textContent = "Test";
-              const models = await _epeOllama.fetchModels(url);
-              const savedModel = _epeOllama.getSettings().model; // Re-read latest
-              modelSelect.innerHTML = "";
-              if (models.length === 0) {
-                const noOpt = document.createElement("option");
-                noOpt.value = "";
-                noOpt.textContent = "— No models found —";
-                modelSelect.appendChild(noOpt);
-              } else {
-                let foundSaved = false;
-                for (const m of models) {
-                  const opt = document.createElement("option");
-                  opt.value = m;
-                  opt.textContent = m;
-                  if (m === savedModel) { opt.selected = true; foundSaved = true; }
-                  modelSelect.appendChild(opt);
-                }
-                if (!foundSaved) {
-                  if (savedModel) {
-                    // The saved model isn't in the fetched list. Do NOT overwrite
-                    // the user's choice — a slow/partial Ollama response would
-                    // otherwise silently reassign their model. Surface it instead.
-                    const missing = document.createElement("option");
-                    missing.value = savedModel;
-                    missing.textContent = savedModel + " (not found)";
-                    missing.selected = true;
-                    modelSelect.insertBefore(missing, modelSelect.firstChild);
-                  } else if (models.length > 0) {
-                    // No saved model at all — first run. Pick one and persist it.
-                    modelSelect.value = models[0];
-                    const cur = _epeOllama.getSettings();
-                    cur.model = models[0];
-                    _epeOllama.saveSettings(cur);
-                  }
-                }
+              modelInput.title = "";
+              const models = (ensured && ensured.models) || [];
+              modelDatalist.innerHTML = "";
+              for (const m of models) {
+                const opt = document.createElement("option");
+                opt.value = m;
+                modelDatalist.appendChild(opt);
+              }
+              if (!modelInput.value.trim() && models.length > 0) {
+                modelInput.value = models[0];
+                const cur = _epeOllama.getSettings();
+                cur.model = models[0];
+                _epeOllama.saveSettings(cur);
               }
             } else {
               statusDot.style.background = "#c44";
               testBtn.textContent = "Test";
-              modelSelect.innerHTML = "";
-              const failOpt = document.createElement("option");
-              failOpt.value = "";
-              // Auto-start couldn't help — tell the user exactly why.
-              const reason = ensured && ensured.autoStart;
-              if (reason === "not_on_path") {
-                failOpt.textContent = "— Ollama not found on PATH —";
-                modelSelect.title = "Ollama isn't on this machine's PATH. Install it, or start it manually with: ollama serve";
-              } else if (reason === "remote") {
-                failOpt.textContent = "— Can't reach Ollama at that URL —";
-                modelSelect.title = "Couldn't reach Ollama at that address. Make sure it's running on that machine and reachable from here.";
-              } else if (reason === "already_starting") {
-                // Another EPE tab (or another concurrent /epe/ollama/check
-                // request) is already running the spawn/poll dance for this
-                // URL. This handler deduped against it, waited up to ~18 s,
-                // and re-probed — but Ollama still isn't answering.
-                failOpt.textContent = "— Ollama is starting — try again shortly —";
-                modelSelect.title = "Another EPE node is already starting Ollama on this URL. Wait a few seconds and press Test again.";
-              } else {
-                failOpt.textContent = "— Ollama not running (run: ollama serve) —";
-                modelSelect.title = "Ollama isn't running. Start it with: ollama serve  —  or on Linux, run: sudo systemctl enable --now ollama  to start it at boot.";
-              }
-              modelSelect.appendChild(failOpt);
+              modelInput.title = (ensured && ensured.error) || "Could not reach API endpoint";
             }
           };
           
-          testBtn.onclick = () => populateModels(urlInput.value.trim());
-          refreshModelsBtn.onclick = () => populateModels(urlInput.value.trim());
+          testBtn.onclick = () => populateModels(urlInput.value.trim(), keyInput.value.trim());
+          refreshModelsBtn.onclick = () => populateModels(urlInput.value.trim(), keyInput.value.trim());
           
-          // Auto-save on any change
-          modelSelect.onchange = () => {
+          modelInput.onchange = () => {
             const cur = _epeOllama.getSettings();
-            cur.model = modelSelect.value;
+            cur.model = modelInput.value.trim();
             _epeOllama.saveSettings(cur);
           };
           
@@ -5772,13 +5669,19 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
             cur.url = urlInput.value.trim() || _epeOllama._defaults.url;
             _epeOllama.saveSettings(cur);
           };
+
+          keyInput.onchange = () => {
+            const cur = _epeOllama.getSettings();
+            cur.apiKey = keyInput.value.trim();
+            _epeOllama.saveSettings(cur);
+          };
           
           saveSettingsBtn.onclick = () => {
             const toSave = {
               url: urlInput.value.trim() || _epeOllama._defaults.url,
-              model: modelSelect.value,
+              apiKey: keyInput.value.trim(),
+              model: modelInput.value.trim(),
             };
-            // Only persist prompts if user has customized them (differ from defaults)
             if (expandTA.value !== _epeOllama._defaults.expandPrompt) {
               toSave.expandPrompt = expandTA.value;
             }
@@ -5807,8 +5710,10 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
             instructTA.value = _epeOllama._defaults.instructPrompt;
           };
           
-          // Auto-test on open
-          populateModels(urlInput.value.trim());
+          // Auto-test on open if URL and key are present
+          if (urlInput.value.trim()) {
+            populateModels(urlInput.value.trim(), keyInput.value.trim());
+          }
         };
         
         // Settings toggle
@@ -5907,14 +5812,11 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           const msg = document.createElement("div");
           msg.style.cssText = "padding: 14px 16px; color: #9aaaba; font-size: 12px; line-height: 1.6;";
           msg.innerHTML = `
-            <div style="color: #6db8e8; font-weight: 600; margin-bottom: 8px;">Ollama not detected</div>
-            <div>This feature uses <b>Ollama</b> to run a local AI model for prompt assistance.</div>
+            <div style="color: #6db8e8; font-weight: 600; margin-bottom: 8px;">AI Endpoint not configured</div>
+            <div>This feature uses an <b>OpenAI-compatible API endpoint</b> for prompt assistance.</div>
             <div style="margin-top: 8px; color: #8a9aac;">
-              1. Install Ollama from <span style="color: #8af;">ollama.com</span><br>
-              2. Run <code style="background:#24303f; padding: 1px 4px; border-radius: 3px; color: #d4dfea;">ollama pull qwen3.5:4b</code> to download a model (example)<br>
-              3. Make sure Ollama is running
+              Click <b>⚙ AI Setup</b> in the title bar to enter your <b>API URL</b>, <b>API Key</b>, and <b>Model</b>.
             </div>
-            <div style="margin-top: 8px; color: #6a7a8d;">If Ollama is running on a different port, click <b>⚙</b> to set the URL.</div>
             <div style="margin-top: 8px; text-align: right;">
               <button id="epe-ai-dismiss" style="background: #1c2431; border: 1px solid rgba(255,255,255,0.06); border-radius: 4px; color: #9aaaba; padding: 3px 12px; cursor: pointer; font-size: 11px;">Dismiss</button>
             </div>
@@ -6352,18 +6254,17 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           
           const powered = document.createElement("div");
           powered.style.cssText = "color: #6a7a8d; font-size: 11px; line-height: 1.5;";
-          powered.innerHTML = `Powered by <b style="color:#9aaaba;">Ollama</b> — a free, local AI model runner.<br><br>` +
+          powered.innerHTML = `Powered by <b style="color:#9aaaba;">OpenAI-compatible APIs</b>.<br><br>` +
             `<b style="color:#9aaaba;">Getting started:</b><br>` +
-            `1. Install Ollama and ensure it is running in the background.<br>` +
-            `2. Choose a model to use at <a href="https://ollama.com/search" target="_blank" style="color:#8af;">ollama.com/search</a> — smaller models are faster, larger ones are smarter, models marked "vision" can also interpret images.<br>` +
-            `3. Download from a terminal — example: <code style="background:#24303f; padding:1px 4px; border-radius:3px; color:#d4dfea;">ollama pull qwen3.5:4b</code><br>` +
-            `4. Open <b style="color:#9aaaba;">AI Setup</b>, click refresh, and select your model`;
+            `1. Open <b style="color:#9aaaba;">⚙ AI Setup</b>.<br>` +
+            `2. Enter your <b style="color:#9aaaba;">API Base URL</b> (e.g. <code style="background:#24303f; padding:1px 4px; border-radius:3px; color:#d4dfea;">https://api.openai.com/v1</code>) and <b style="color:#9aaaba;">API Key</b>.<br>` +
+            `3. Select or type your <b style="color:#9aaaba;">Model</b> (e.g. <code style="background:#24303f; padding:1px 4px; border-radius:3px; color:#d4dfea;">gpt-4o-mini</code>).`;
           
           const btnRow2 = document.createElement("div");
           btnRow2.style.cssText = "display: flex; gap: 8px; justify-content: flex-end; margin-top: 2px;";
           
           const setupBtn = document.createElement("button");
-          setupBtn.textContent = "⚙ Set up Ollama";
+          setupBtn.textContent = "⚙ Open AI Setup";
           setupBtn.style.cssText = "background: rgba(100, 130, 230, 0.25); border: 1px solid rgba(100, 130, 230, 0.4); border-radius: 4px; color: #a0c0ff; padding: 5px 14px; cursor: pointer; font-size: 11px;";
           setupBtn.onclick = () => {
             localStorage.setItem("epe_ai_welcomed", "1");
@@ -6411,22 +6312,20 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
             return;
           }
 
-          // Check connection
+          // Check endpoint & model
           const settings = _epeOllama.getSettings();
-          const connected = await _epeOllama.checkConnection(settings.url);
-          if (!connected) {
+          if (!settings.url) {
             showAiNotConnected();
             return;
           }
 
-          // Check model — only auto-detect when the user has never chosen one.
           if (!settings.model) {
-            const models = await _epeOllama.fetchModels(settings.url);
+            const models = await _epeOllama.fetchModels(settings.url, settings.apiKey);
             if (models.length > 0) {
               settings.model = models[0];
               _epeOllama.saveSettings(settings);
             } else {
-              showAiError("No models found in Ollama. Run <code style='background:#24303f; padding:1px 4px; border-radius:3px;'>ollama pull qwen3.5:4b</code> to download one (example).");
+              showAiError("No model configured. Open <b>⚙ AI Setup</b> to enter your API URL, API Key, and Model.");
               return;
             }
           }
@@ -6652,20 +6551,18 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           if (_aiAbort === _runCtrl) _aiAbort = null;
         };
         
-        // Shared Ollama connectivity check — shows a clear message if not configured
+        // Shared AI configuration check — shows a clear message if not configured
         const _checkOllamaOrWarn = async () => {
           const settings = _epeOllama.getSettings();
-          const connected = await _epeOllama.checkConnection(settings.url).catch(() => false);
-          if (!connected) {
+          if (!settings.url || !settings.model) {
             const msg = document.createElement("div");
             msg.style.cssText = "padding:14px 16px;font-size:12px;line-height:1.7;";
             msg.innerHTML = `
-              <div style="color:#6db8e8;font-weight:600;font-size:13px;margin-bottom:8px;">⚠ Ollama not configured</div>
-              <div style="color:#aab8c8;">AI Prompt Enhancements require <b>Ollama</b> running locally.</div>
+              <div style="color:#6db8e8;font-weight:600;font-size:13px;margin-bottom:8px;">⚠ AI Endpoint not configured</div>
+              <div style="color:#aab8c8;">AI Prompt Enhancements require an OpenAI-compatible endpoint and model.</div>
               <div style="color:#8a9aac;margin-top:8px;">
-                1. Install Ollama from <span style="color:#8af;">ollama.com</span><br>
-                2. Run <code style="background:#24303f;padding:1px 5px;border-radius:3px;color:#d4dfea;">ollama pull qwen3.5:4b</code> or <code style="background:#24303f;padding:1px 5px;border-radius:3px;color:#d4dfea;">qwen3.5:9b</code><br>
-                3. Make sure Ollama is running, then click <b>AI Setup</b> to set the URL.
+                1. Click <b>⚙ AI Setup</b> in the title bar<br>
+                2. Enter your <b>API URL</b>, <b>API Key</b>, and <b>Model</b> (e.g. <code style="background:#24303f;padding:1px 5px;border-radius:3px;color:#d4dfea;">gpt-4o-mini</code>)
               </div>
               <div style="margin-top:10px;text-align:right;">
                 <button id="epe-ollama-warn-dismiss" style="background:#1c2431;border:1px solid rgba(255,255,255,0.08);border-radius:4px;color:#9aaaba;padding:3px 14px;cursor:pointer;font-size:11px;">Dismiss</button>
@@ -13006,42 +12903,20 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           return result;
         };
 
-        // Map current slider values to an Ollama options object. Phase 4 mapping:
-        // each slider owns exactly one sampling lever, so no slider can silently
-        // cancel part of another. Neutral (50) sits close to Ollama's own stock
-        // sampling rather than well below it.
-        //   creativity → temperature (0.55–1.20)   50 → 0.875
-        //   length     → num_predict (200–800)
-        //   focus      → top_p (0.98–0.78), top_k (100–40)   50 → 0.88 / 70
-        //   variability→ repeat_penalty (1.00–1.15), repeat_last_n,
-        //                seed (fixed 42 at <=10, else random)
-        //   boldness   → min_p (0.06–0.00)   50 → 0.03
-        //   subjectGrip→ system prompt modifier only (no sampling param)
-        //
-        // Phase 3 sent presence_penalty, which is not an Ollama parameter — it was
-        // silently discarded, leaving Variability inert apart from the seed pin.
-        // repeat_penalty / repeat_last_n are the supported repetition controls.
-        // Phase 3 also took top_p as min(creativity term, focus term); at Focus >= 50
-        // the focus term always won, so Creativity's top_p contribution never applied.
-        // Focus now owns top_p outright.
+        // Map current slider values to OpenAI chat completion sampling parameters.
         const _composeOllamaOpts = () => {
           const cr = _sliderValues.creativity;
           const ln = _sliderValues.length;
           const fc = _sliderValues.focus;
           const vb = _sliderValues.variability;
-          const bd = _sliderValues.boldness;
 
           const temperature = +(0.55 + (cr / 100) * 0.65).toFixed(3);
           const top_p = +(0.98 - (fc / 100) * 0.20).toFixed(3);
-          const top_k = Math.round(100 - (fc / 100) * 60);
-          const num_predict = Math.round(200 + (ln / 100) * 600);
+          const max_tokens = Math.round(200 + (ln / 100) * 600);
+          const presence_penalty = +((vb / 100) * 0.60).toFixed(3);
           const seed = (vb <= 10) ? 42 : -1;
-          const repeat_penalty = +(1.00 + (vb / 100) * 0.15).toFixed(3);
-          const repeat_last_n = vb > 50 ? 256 : 64;
-          const min_p = +(0.06 - (bd / 100) * 0.06).toFixed(3);
 
-          return { temperature, top_p, top_k, num_predict, min_p, seed,
-                   repeat_penalty, repeat_last_n };
+          return { temperature, top_p, max_tokens, presence_penalty, seed };
         };
         // ─────────────────────────────────────────────────────────────────
 
@@ -13714,7 +13589,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
         const _epeOllamaWordAlternatives = async (word, context, barHost, mode) => {
           // Model is resolved inside _epeOllama.generate() via settings.model.
           const settings = _epeOllama.getSettings ? _epeOllama.getSettings() : {};
-          if (!settings.model) { _toast("No Ollama model selected (AI Setup)."); return []; }
+          if (!settings.model) { _toast("No AI model selected (AI Setup)."); return []; }
           // New request cancels any pending grace-abort from a prior one.
           _cancelWordAltGrace();
           // Take the slot: abort whatever holds it, THEN own it. Overwriting
@@ -13769,8 +13644,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           };
 
           const _opts = {
-            keep_alive: 300,
-            options: { temperature: (mode === "synonym") ? 0.5 : 0.6, num_predict: 48 },
+            options: { temperature: (mode === "synonym") ? 0.5 : 0.6, max_tokens: 48 },
             signal: _sig,
             onRetry: () => {
               if (barHost) {
@@ -13800,7 +13674,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
               _toast("This model reasons before answering — a non-thinking model is much faster here.");
               return [];
             }
-            _toast("Ollama request failed."); return [];
+            _toast("API request failed."); return [];
           }
         };
 
@@ -15347,7 +15221,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
           const _ieApplyOne = async (instr, opts) => {
             opts = opts || {};
             const settings = _epeOllama.getSettings ? _epeOllama.getSettings() : {};
-            if (!settings.model) { _toast("No Ollama model selected (AI Setup)."); return false; }
+            if (!settings.model) { _toast("No AI model selected (AI Setup)."); return false; }
 
             const sys = settings.instructPrompt || _epeOllama._defaults.instructPrompt;
             // Prior direction gives relative instructions ("dial that back") a
@@ -15399,9 +15273,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
                 sys, usr,
                 {
                   signal: _ieCtrl.signal,
-                  // Rewrites can be long; without a floor this inherits Ollama's
-                  // default and truncates mid-sentence on sweeping edits.
-                  options: { temperature: 0.4, num_predict: 2048 },
+                  options: { temperature: 0.4, max_tokens: 2048 },
                 },
                 null,
                 (partial) => {
@@ -15426,7 +15298,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
                 // Discard/Cancel already restored the original prompt.
                 return false;
               }
-              _toast((err && err.message) || "Ollama request failed.");
+              _toast((err && err.message) || "API request failed.");
             } finally {
               if (_aiAbort === _ieCtrl) _aiAbort = null;
               if (textEl._epeUndoMute) textEl._epeUndoMute(false);
@@ -15926,7 +15798,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
 
         // AI Setup becomes a gear in the title bar.
         aiSettingsBtn.textContent = "⚙ AI Setup";
-        aiSettingsBtn.title = "AI Setup — Ollama URL, model, and system prompts";
+        aiSettingsBtn.title = "AI Setup — API URL, API key, model, and system prompts";
         aiSettingsBtn.style.cssText =
           "background:none;border:none;color:#ffffff;font-size:13px;cursor:pointer;" +
           "padding:0 4px;line-height:1;";
@@ -15944,7 +15816,7 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
             label: "Quick start",
             html:
               '<div style="line-height:1.8;">' +
-              '<b style="color:#a8d6f5;">1.</b> Open <b>⚙ AI Setup</b> (title bar) and pick your Ollama model.<br>' +
+              '<b style="color:#a8d6f5;">1.</b> Open <b>⚙ AI Setup</b> (title bar) and configure your API URL, API key, and model.<br>' +
               '<b style="color:#a8d6f5;">2.</b> Under <b>Wireless targets</b>, click <b>+ Add target</b> and select your CLIP Text Encode node(s).<br>' +
               '<b style="color:#a8d6f5;">3.</b> Write a rough idea in the editor.<br>' +
               '<b style="color:#a8d6f5;">4.</b> Press <b>Enhance</b> — the AI expands it into a full, diffusion-ready prompt.<br>' +

@@ -24,8 +24,8 @@ class EPENode:
     # library and the search results. Without it the one place a new user
     # meets the node says nothing about it.
     DESCRIPTION = ("A full prompt-writing studio in one node — AI enhance, "
-                   "variations and instruct-edit through your local Ollama "
-                   "models, prompt browsing from Civitai and Genur, a saved "
+                   "variations and instruct-edit through OpenAI-compatible "
+                   "endpoints, prompt browsing from Civitai and Genur, a saved "
                    "library, and wireless prompt injection into any text "
                    "widget in the graph.")
 

@@ -9,7 +9,7 @@
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-%E2%98%95-ffdd00?labelColor=1c2431)](https://buymeacoffee.com/pixelpainter)
 
 **A full prompt-writing studio inside a single ComfyUI node** — AI-powered editing, style targeting,
-prompt browsing, and wireless prompt injection, all driven by your local [Ollama](https://ollama.com) models.<br>
+prompt browsing, and wireless prompt injection, powered by OpenAI-compatible endpoints.<br>
 No cloud APIs. No keys. Nothing leaves your machine.
 
 <img src="EPE_Node.png" alt="Enhanced Prompt Editor node" width="850">
@@ -81,32 +81,23 @@ Restart ComfyUI after installation.
 | Requirement | Notes |
 |---|---|
 | **ComfyUI** | Any recent build |
-| **[Ollama](https://ollama.com/download)** | Must be installed and running — **this powers all AI features** |
-| Text model | Any capable instruct model (e.g. `mistral`, `nemotron`, `gpt-oss`) |
-| Vision model | Needed only for Image/Video to Prompt (e.g. `qwen3.5`, `gemma4`) |
+| **OpenAI-compatible endpoint** | Hosted or self-hosted `/v1` endpoint + API key — **this powers all AI features** |
+| Text model | Any capable instruct model (e.g. `gpt-4o-mini`, `gpt-4o`) |
+| Vision model | Needed only for Image/Video to Prompt (e.g. `gpt-4o-mini`, `qwen-vl`) |
 | Python `av` | **Optional** — only for Video to Prompt. Install with `pip install "av>=10.0.0,<16"` |
 
 > Model quality matters: larger models follow the style system noticeably better.
 
-### Setting up Ollama
+### Setting up an AI endpoint
 
-1. **Install Ollama** — download the installer for Windows or macOS from [ollama.com/download](https://ollama.com/download) and run it. On Linux: `curl -fsSL https://ollama.com/install.sh | sh`. Once installed, Ollama runs quietly in the background.
-2. **Download a model** — open a terminal (Command Prompt / PowerShell on Windows) and pull a model:
-
-```bash
-# a text model for Enhance, Variations, Instruct edit, Synonyms…
-ollama pull mistral
-
-# a vision model for Image to Prompt / Video to Prompt
-ollama pull qwen3-vl
-```
-
-3. **Verify** — `ollama list` shows your installed models. That's it: EPE finds them automatically in **⚙ AI Setup**.
+1. Open **⚙ AI Setup** in the node's title bar.
+2. Enter your **API URL** (e.g. `https://api.openai.com/v1`, or any OpenAI-compatible `/v1` base URL) and **API Key** (stored in browser `localStorage`).
+3. Click **Test** (or **↻**) to load models from `/models`, or type a model ID directly.
 
 ## Quick start
 
 1. Add the node: double-click the canvas → search **Enhanced Prompt Editor**
-2. Open **⚙ AI Setup** (title bar) and pick your Ollama model
+2. Open **⚙ AI Setup** (title bar) and configure your API URL, API key, and model
 3. Under **Wireless targets**, click **+ Add target** and select your CLIP Text Encode node(s)
 4. Write a rough idea and press **Enhance**
 5. Queue — the prompt is injected into your targets automatically on every run
